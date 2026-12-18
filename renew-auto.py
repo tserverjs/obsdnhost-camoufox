@@ -409,81 +409,87 @@ def send_wechat(content: str) -> bool:
 
 
 # ==================== Turnstile 验证处理 ====================
-def get_turnstile_token(page) -> str:
-    """读取 Turnstile 生成的 token（不依赖 window.turnstile 是否可见）。"""
+def _turnstile_inputs(page, scope: str = "") -> list:
+    """读取指定范围内的 Turnstile 隐藏 token input，返回 [(input_id, value), ...]。"""
     try:
-        token_inputs = page.locator(
+        root = page.locator(scope) if scope else page
+        loc = root.locator(
             'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
         )
-        for i in range(token_inputs.count()):
-            token_val = token_inputs.nth(i).get_attribute("value") or ""
-            if len(token_val) > 20:
-                return token_val
+        out = []
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            out.append((el.get_attribute("id") or "", el.get_attribute("value") or ""))
+        return out
     except Exception:
-        pass
-
-    try:
-        token = page.evaluate(
-            """() => {
-                try {
-                    if (typeof turnstile !== 'undefined' && turnstile &&
-                        typeof turnstile.getResponse === 'function') {
-                        const id = window['turnstileWidget_login'];
-                        if (id !== null && id !== undefined) {
-                            const r = turnstile.getResponse(id);
-                            if (r && String(r).length > 20) return String(r);
-                        }
-                    }
-                } catch (e) {}
-                return '';
-            }"""
-        )
-        return token or ""
-    except Exception:
-        return ""
+        return []
 
 
-def ensure_turnstile_passed(page, timeout: int = 60) -> bool:
+def get_turnstile_token(page, scope: str = "") -> str:
+    """读取 Turnstile 生成的 token；scope 可限定到具体表单/组件避免串 token。"""
+    for _, value in _turnstile_inputs(page, scope):
+        if len(value) > 20:
+            return value
+    return ""
+
+
+def turnstile_widget_ids(page, scope: str = "") -> list:
+    """由隐藏 input 的 id 推导 Turnstile widget id（cf-chl-widget-xxxx_response -> cf-chl-widget-xxxx）。"""
+    ids = []
+    for input_id, _ in _turnstile_inputs(page, scope):
+        if input_id.endswith("_response"):
+            ids.append(input_id[: -len("_response")])
+        elif input_id:
+            ids.append(input_id)
+    return ids
+
+
+def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
     """
-    等待并完成 Turnstile 验证。
+    等待并完成指定范围内的 Turnstile 验证。
 
-    注意：本站 Turnstile 的 iframe 位于 Shadow DOM 中，普通的
-    `page.locator('iframe[src*=challenges.cloudflare.com]')` 和
-    `page.frame_locator(...)` 都找不到它；但 `page.frames` 里可以拿到这个 frame。
-    因此这里遍历 page.frames 找到 challenges.cloudflare.com 的 Turnstile frame，
-    点击其 body 内复选框常见坐标，并持续检查隐藏 input `cf-turnstile-response`
-    是否已写入 token。
+    重要坑点（实测）：
+    1. 本站 Turnstile 的 iframe 位于 Shadow DOM 中，普通的
+       `page.locator('iframe[src*=challenges.cloudflare.com]')` 和
+       `page.frame_locator(...)` 都找不到它；但 `page.frames` 里能拿到该 frame，
+       并且可以通过隐藏 input 的 id 与 frame.name 对齐（cf-chl-widget-xxxx）。
+    2. 登录页有 Turnstile，服务详情页的“免费续期”表单里还有**第二个** Turnstile
+       （form#free-renewal / #cf-turnstile-free-renewal）。点击 Renew 前必须先通过它，
+       否则站点会返回 “The CAPTCHA is required.”，到期时间不会变化。
+
+    scope 建议传 ``#login`` 或 ``#free-renewal``。
     """
-    print("🛡️ 开始进行 Turnstile 验证检查...")
+    label = f"scope={scope}" if scope else "scope=all"
+    print(f"🛡️ 开始进行 Turnstile 验证检查（{label}）...")
     deadline = time.time() + timeout
     last_click = {}
     last_debug = 0.0
     click_positions = [{"x": 30, "y": 32}, {"x": 45, "y": 32}, {"x": 60, "y": 32}]
 
     while time.time() < deadline:
-        # 1) 检查隐藏 input / 回调 token
-        if get_turnstile_token(page):
+        # 1) 检查目标范围内的隐藏 input token
+        if get_turnstile_token(page, scope):
             print("  🎉 Turnstile 验证通过（Token 已生成）")
             return True
 
-        # 2) 找到 Turnstile 的 frame（跳过 tawk.to 等其它 iframe）
+        # 2) 找到对应的 Turnstile frame（按 widget id 精确匹配；跳过 tawk.to 等其它 iframe）
+        widget_ids = turnstile_widget_ids(page, scope)
         cf_frames = []
         try:
             for f in page.frames:
                 url = getattr(f, "url", "") or ""
+                name = getattr(f, "name", "") or ""
                 if "challenges.cloudflare.com" not in url:
                     continue
-                if (
+                if widget_ids:
+                    if any(w and (w == name or w in name or w in url) for w in widget_ids):
+                        cf_frames.append(f)
+                elif (
                     "turnstile" in url
                     or "cf-chl" in url
-                    or (getattr(f, "name", "") or "").startswith("cf-chl")
+                    or name.startswith("cf-chl")
                 ):
                     cf_frames.append(f)
-            if not cf_frames:
-                cf_frames = [
-                    f for f in page.frames
-                    if "challenges.cloudflare.com" in (getattr(f, "url", "") or "")
-                ]
         except Exception:
             cf_frames = []
 
@@ -521,14 +527,14 @@ def ensure_turnstile_passed(page, timeout: int = 60) -> bool:
                             except Exception:
                                 pass
                             time.sleep(0.3)
-                            if get_turnstile_token(page):
+                            if get_turnstile_token(page, scope):
                                 print("  🎉 Turnstile 验证通过（Token 已生成）")
                                 return True
                 except Exception as e:
                     print(f"  ℹ️ Turnstile 点击尝试失败: {e}")
             last_click[key] = time.time()
 
-        # 3) 每 5 秒打印一次诊断信息，便于排查 Cloudflare 是否只显示“Checking your Browser…”
+        # 3) 每 5 秒打印一次诊断信息，便于排查 Cloudflare 状态
         if time.time() - last_debug >= 5:
             last_debug = time.time()
             info = []
@@ -548,12 +554,16 @@ def ensure_turnstile_passed(page, timeout: int = 60) -> bool:
                     )
                 except Exception:
                     pass
-            token_len = len(get_turnstile_token(page))
-            print(f"  ℹ️ Turnstile 状态: frames={len(cf_frames)} token_len={token_len} {info}")
+            token_len = len(get_turnstile_token(page, scope))
+            inputs_len = len(_turnstile_inputs(page, scope))
+            print(
+                f"  ℹ️ Turnstile 状态（{label}）: frames={len(cf_frames)} "
+                f"inputs={inputs_len} token_len={token_len} widget_ids={widget_ids[:2]} {info}"
+            )
 
         time.sleep(1)
 
-    print("  ⚠️ Turnstile 验证超时或未生成 Token")
+    print(f"  ⚠️ Turnstile 验证超时或未生成 Token（{label}）")
     return False
 
 # ==================== 登录页结构探测 JS ====================
@@ -872,7 +882,7 @@ def login(page) -> tuple:
     password_input.fill(ACCOUNT_PASS)
     time.sleep(0.5)
 
-    turnstile_ok = ensure_turnstile_passed(page, timeout=60)
+    turnstile_ok = ensure_turnstile_passed(page, timeout=60, scope="#login")
     shot(page, "02_turnstile_check")
     if not turnstile_ok:
         return False, "Cloudflare Turnstile 验证未通过"
@@ -1173,6 +1183,42 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
             shot(page, f"{tag}_renew_button_missing")
             print(f"  ⚠️ {result['reason']}")
             return result
+
+    # ⚠️ 免费续期表单里有独立的 Turnstile：点击 Renew 前必须先通过它，
+    #    否则站点会返回 “The CAPTCHA is required.”，到期时间不会变化。
+    renew_scope = ""
+    try:
+        if page.locator("#free-renewal").count() > 0:
+            renew_scope = "#free-renewal"
+        elif page.locator("#cf-turnstile-free-renewal").count() > 0:
+            renew_scope = "#cf-turnstile-free-renewal"
+        else:
+            # 兜底：服务详情页上任何非登录的 Turnstile 控件
+            for sel in ('[id^="cf-turnstile-"]', 'input[name="cf-turnstile-response"]'):
+                loc = page.locator(sel)
+                if loc.count() > 0:
+                    widget = loc.first
+                    wid = widget.get_attribute("id") or ""
+                    if wid.startswith("cf-turnstile-"):
+                        renew_scope = f"#{wid}"
+                    break
+    except Exception:
+        renew_scope = ""
+
+    if renew_scope:
+        print(f"🛡️ 检测到续期表单验证区域: {renew_scope}，先通过 Turnstile...")
+        if not ensure_turnstile_passed(page, timeout=60, scope=renew_scope):
+            result["reason"] = "续期表单的 Turnstile 验证未通过"
+            print(f"  ⚠️ {result['reason']}")
+            shot(page, f"{tag}_renew_captcha_failed")
+            return result
+        # 通过验证后重新确认 Renew 按钮仍在
+        if page.locator('[data-obs-renew-btn="1"]').count() == 0:
+            page.wait_for_timeout(1000)
+            try:
+                page.evaluate(EXTRACT_RENEWAL_JS)
+            except Exception:
+                pass
 
     # 点击 Renew
     dialog_start = len(DIALOG_MESSAGES)
