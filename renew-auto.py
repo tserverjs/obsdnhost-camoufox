@@ -69,6 +69,9 @@ RENEW_WAIT_SECONDS = int(os.getenv("RENEW_WAIT_SECONDS", "45") or "45")
 # 看门狗硬超时（秒）
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
 
+# 运行过程中捕获到的浏览器原生弹窗文案（如 confirm/alert），用于诊断与通知
+DIALOG_MESSAGES = []
+
 
 # ==================== Playwright 录屏 ffmpeg 预检 ====================
 def _playwright_ffmpeg_revision() -> str:
@@ -1028,6 +1031,7 @@ def click_confirm_if_present(page) -> str:
 def make_result_base(service_name: str, url: str = "") -> dict:
     return {
         "service_name": service_name,
+        "service_card_text": "",
         "url": url,
         "renewal_before": "",
         "renewal_after": "",
@@ -1093,6 +1097,7 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
             return result
 
     # 点击 Renew
+    dialog_start = len(DIALOG_MESSAGES)
     print("  👆 点击 Renew 按钮...")
     renew_btn = page.locator('[data-obs-renew-btn="1"]').first
     if not visual_click_locator(page, renew_btn):
@@ -1176,8 +1181,12 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
 
     try:
         notices = page.evaluate(EXTRACT_NOTICES_JS) or []
-        if notices:
-            result["notice"] = "；".join(str(x) for x in notices if x)[:500]
+        notice_items = [str(x) for x in notices if x]
+        new_dialogs = DIALOG_MESSAGES[dialog_start:]
+        if new_dialogs:
+            notice_items.extend([f"弹窗提示：{m}" for m in new_dialogs if m])
+        if notice_items:
+            result["notice"] = "；".join(notice_items)[:500]
     except Exception:
         pass
 
@@ -1205,6 +1214,9 @@ def format_wechat_message(results: list, beijing_time_str: str) -> str:
         ok = bool(r.get("success"))
         lines.append(f"【服务 {i}】{r.get('service_name') or '未命名服务'}")
         lines.append(f"📊 续期结果：{'✅ 续期成功' if ok else '❌ 续期未成功'}")
+        card_text = " ".join((r.get("service_card_text") or "").split())
+        if card_text:
+            lines.append(f"🗂️ 服务信息（Active Services）：{card_text[:400]}")
 
         before = (r.get("renewal_before") or "未获取到").strip()
         after = (r.get("renewal_after") or "未获取到").strip()
@@ -1312,6 +1324,7 @@ def main():
     def _on_dialog(dialog):
         try:
             print(f"  💬 原生弹窗: {dialog.message}")
+            DIALOG_MESSAGES.append(str(dialog.message))
             dialog.accept()
         except Exception:
             pass
@@ -1390,6 +1403,7 @@ def main():
                     clicked = visual_click_locator(page, manage_loc)
                     if not clicked:
                         r = make_result_base(service_name, page.url)
+                        r["service_card_text"] = pick.get("card_text") or ""
                         r["reason"] = f"点击 Manage 按钮失败（idx={pick.get('idx')}）"
                         results.append(r)
                         cursor = pick_pos + 1
@@ -1406,6 +1420,7 @@ def main():
                     page.wait_for_timeout(1200)
 
                     res = process_service_detail(page, service_name, f"{round_idx + 1:02d}")
+                    res["service_card_text"] = pick.get("card_text") or ""
                     results.append(res)
 
                     detail_url = normalize_url(page.url)

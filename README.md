@@ -107,7 +107,7 @@ python renew-auto.py --check-ffmpeg
 - 支持在 Actions 页面手动 `workflow_dispatch`；
 - 推送到 `main` 分支（且修改了脚本或工作流）时触发一次，方便验证。
 
-首次使用请到仓库 **Settings → Secrets and variables → Actions** 添加：
+首次使用请到仓库 **Settings → Secrets and variables → Actions** 添加（未配置时推送触发的运行会在脚本步骤提示未配置账号）：
 
 1. `OBSDNHOST_USER`：OBSDNHOST 账号邮箱
 2. `OBSDNHOST_PASS`：OBSDNHOST 账号密码
