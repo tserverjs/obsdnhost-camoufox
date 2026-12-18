@@ -1,0 +1,163 @@
+name: 🖥️ OBSDNHOST 自动续期（Camoufox 免费版）
+
+on:
+  schedule:
+    # GitHub 原生 schedule 在个人低活跃仓库上会被延迟甚至整次跳过，
+    # 这里多设几个时间点提高命中率；更稳定的定时可用 trigger_workflows.py 走 workflow_dispatch。
+    # 北京时间 10:00 / 18:00 / 23:00
+    - cron: '0 2 * * *'
+    - cron: '0 10 * * *'
+    - cron: '0 15 * * *'
+  workflow_dispatch:      # 支持在 Actions 页面手动触发
+  push:                   # 推送代码即触发一次，方便验证修复是否生效
+    branches: [main]
+    paths:
+      - 'renew-auto.py'
+      - '.github/workflows/obsdnhost-renew.yml'
+
+env:
+  TZ: Asia/Shanghai      # 全局配置为北京时间时区
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25   # 防止卡死浪费额度
+
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'   # Camoufox 0.5.10+ 要求 Python 3.11+
+
+      - name: 📦 安装系统依赖（中文字体 + 中文 locale）
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          # fonts-*: 中文字体；xvfb + util-linux(setpriv): Camoufox headless="virtual" 运行需要
+          sudo apt-get install -y --no-install-recommends \
+            fonts-wqy-zenhei fonts-wqy-microhei locales \
+            xvfb util-linux
+          sudo sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/' /etc/locale.gen || true
+          sudo locale-gen zh_CN.UTF-8 || echo "::warning title=locale-gen::中文 locale 生成失败，浏览器 UI 可能仍为英文（不影响 navigator.language=zh-CN）"
+          echo "✅ 已安装中文字体并生成 zh_CN.UTF-8 locale"
+
+      - name: 🀄 校验中文字体与 locale
+        run: |
+          echo "--- 已安装的中文字体 ---"
+          fc-list :lang=zh | head -10 || true
+          echo "--- 可用 locale ---"
+          locale -a | grep -i zh || echo "（未生成 zh locale，浏览器 UI 语言可能回落 en-US）"
+
+      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoufox
+        env:
+          # camoufox fetch 会调 GitHub API 查 release，不认证会被限流（403 rate limit exceeded）
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pip install --upgrade pip
+          # 固定 camoufox==0.5.9：0.5.10b0 起内核拆分出 camoucore，行为有变动
+          pip install -r requirements.txt
+
+          # 下载隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型；限流时重试
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            if python -m camoufox fetch; then ok=1; break; fi
+            echo "::warning title=camoufox fetch::第 ${attempt} 次失败，10s 后重试"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error title=camoufox fetch::内核下载失败（多为 GitHub API 限流），请稍后重跑"
+            exit 1
+          fi
+
+          # Camoufox 基于 Firefox，装齐 Firefox 所需系统运行库
+          sudo -E "$(which python)" -m playwright install-deps firefox \
+            || echo "::warning title=Firefox 运行库::install-deps 失败，继续尝试运行（多数库在 ubuntu-latest 上已预装）"
+
+      - name: 🎬 安装 Playwright 录屏 ffmpeg（必须与 pip 版 playwright 版本匹配）
+        run: |
+          # 注意：必须用 `python -m playwright`，不要用 npm/npx 版 playwright，
+          # 否则 ffmpeg 版本目录对不上，脚本会找不到自己的 ffmpeg。
+          python -m playwright install ffmpeg
+          python renew-auto.py --check-ffmpeg || echo "::warning title=录屏不可用::未找到 Playwright ffmpeg，本次不生成操作视频（截图与续期流程不受影响）"
+
+      - name: 🌐 启动 GOST 代理隧道（支持失败自动降级直连）
+        id: proxy_setup
+        env:
+          GOST_PROXY: ${{ secrets.GOST_PROXY }}
+        run: |
+          USE_PROXY="false"
+          if [ -n "${GOST_PROXY}" ]; then
+            echo "🔍 检测到 GOST_PROXY 配置，尝试启动隧道..."
+            GOST_VERSION=$(curl -s https://api.github.com/repos/go-gost/gost/releases/latest | grep '"tag_name"' | cut -d'"' -f4 | tr -d 'v')
+            echo "📦 GOST 版本: ${GOST_VERSION}"
+            wget -q "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_amd64.tar.gz"
+            tar -xzf "gost_${GOST_VERSION}_linux_amd64.tar.gz"
+            chmod +x ./gost
+            nohup ./gost -L socks5://127.0.0.1:40000 -F "${GOST_PROXY}" > gost.log 2>&1 &
+            sleep 6
+
+            EXIT_IP=$(curl -s --max-time 6 --proxy socks5://127.0.0.1:40000 https://api.ipify.org || true)
+            if [ -n "${EXIT_IP}" ]; then
+              echo "✅ 代理节点连通成功，出口 IP: ${EXIT_IP}"
+              USE_PROXY="true"
+            else
+              echo "⚠️ GOST 代理隧道连接失败，查看日志如下："
+              cat gost.log || true
+              echo "🔄 自动降级为【直连模式】继续运行..."
+            fi
+          else
+            echo "ℹ️ 未配置 GOST_PROXY，直接使用【直连模式】"
+          fi
+
+          if [ "$USE_PROXY" = "true" ]; then
+            echo "PROXY_SERVER=socks5://127.0.0.1:40000" >> $GITHUB_ENV
+          else
+            echo "PROXY_SERVER=" >> $GITHUB_ENV
+          fi
+
+      - name: 🔄 运行 OBSDNHOST 自动续期脚本（Camoufox headless=virtual）
+        env:
+          OBSDNHOST_USER: ${{ secrets.OBSDNHOST_USER }}
+          OBSDNHOST_PASS: ${{ secrets.OBSDNHOST_PASS }}
+          WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
+          # Camoufox 完全免费，无需 license key
+          HEADLESS: "virtual"     # Camoufox 自带虚拟显示，无需 xvfb；最不易被识别
+          CAMOUFOX_OS: "windows"  # 伪装 Windows 指纹
+          CAMOUFOX_LOCALE: ${{ vars.CAMOUFOX_LOCALE || 'zh-CN' }}
+          # 录屏开关：仓库变量 ENABLE_VIDEO=false 可彻底关闭（脚本内也有 ffmpeg 缺失自动降级）
+          ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
+          # 硬超时保护：超时自动中止并推送企微告警
+          WATCHDOG_SECONDS: "900"
+          MAX_SERVICES: "10"
+          RENEW_WAIT_SECONDS: "45"
+        run: |
+          echo "⏰ 当前运行时间（北京时间）：$(date)"
+          echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"
+          echo "🀄 浏览器语言: ${CAMOUFOX_LOCALE}"
+          echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
+          python renew-auto.py
+
+      - name: 📷 上传调试截图与结果文件
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: obsdnhost-screenshots-${{ github.run_id }}-${{ github.run_attempt }}
+          # 截图 + JSON/TXT 结果文件，便于核对 Renewal 抓取与续期前后对比
+          path: |
+            screenshots/*.png
+            screenshots/*.txt
+            screenshots/*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 🎬 上传操作录屏
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: obsdnhost-video-${{ github.run_id }}-${{ github.run_attempt }}
+          path: "videos/*.webm"
+          if-no-files-found: ignore   # 录屏降级关闭时不报错
+          retention-days: 7

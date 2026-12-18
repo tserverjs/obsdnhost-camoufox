@@ -1,0 +1,193 @@
+# 🖥️ OBSDNHOST 自动续期监控（Camoufox 版）
+
+本项目参考 [tserverjs/acl-camoufox](https://github.com/tserverjs/acl-camoufox) 编写，使用 Python + [Camoufox](https://camoufox.com)（开源、免费、无需 license key 的反检测 Firefox 浏览器），自动完成 OBSDNHOST 的登录、进入服务详情页、点击 **Renew** 续期，并在续期成功后通过企业微信机器人推送中文美化后的最新 Renewal 信息（附 JSON 文本数据）。
+
+## ✨ 功能流程
+
+1. 打开 <https://obsdnhost.com/login>，填写邮箱、密码，处理 Cloudflare Turnstile，完成登录。
+2. 登录后进入 Dashboard，定位 **Active Services** 区域，读取服务卡片信息，并点击 **Manage** 按钮进入服务器详情页。
+3. 在详情页读取 Renewal 区域：
+
+   ```text
+   Renewal
+
+   Expires on Dec 19, 2026 16:17 (22 hours from now)
+   Renew
+   ```
+
+4. 记录点击 Renew 前的到期时间，点击 **Renew**（如出现确认框会自动确认），等待页面更新并重新读取到期时间。
+5. 对比点击前后的 `Expires on ...` 绝对时间（忽略 `(22 hours from now)` 这类相对时间变化）：
+
+   - 新到期时间晚于旧到期时间 → **续期成功**；
+   - 到期时间没有变化或未获取到 → **续期未成功**，也会推送告警说明。
+6. 将结果格式化为中文美化文本 + JSON txt 数据，发送到企业微信机器人，并保存到 `screenshots/renewal_result.json` / `screenshots/renewal_result.txt`。
+
+> 页面上如果存在多个 Active Services，脚本会依次处理（默认最多 `MAX_SERVICES=10` 个），并在一条推送中汇总所有服务的结果。
+
+## 📁 目录结构
+
+```text
+.
+├── renew-auto.py                                 # 主 Python 自动续期脚本
+├── requirements.txt                              # Python 依赖（camoufox 固定 0.5.9）
+├── setup_secrets.py                              # 一键写入 Actions Secrets（libsodium 加密）
+├── trigger_workflows.py                          # 外部定时触发 workflow_dispatch
+├── .github/
+│   └── workflows/
+│       └── obsdnhost-renew.yml                   # GitHub Actions 工作流
+├── screenshots/                                  # 调试截图与结果 JSON/TXT（运行时生成）
+├── videos/                                       # 操作录屏 .webm（运行时生成）
+└── README.md
+```
+
+## 🔧 环境变量
+
+### 脚本运行所需
+
+| 环境变量 | 必填 | 默认值 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `OBSDNHOST_USER` | **是** | - | OBSDNHOST 账号邮箱 |
+| `OBSDNHOST_PASS` | **是** | - | OBSDNHOST 账号密码 |
+| `WECHAT_WEBHOOK_KEY` | 否 | `""` | 企业微信机器人 Webhook Key（只填 key，不要带完整 URL） |
+| `PROXY_SERVER` | 否 | `""` | 代理地址，例如 `socks5://127.0.0.1:40000`；留空则直连 |
+| `OBSDNHOST_LOGIN_URL` | 否 | `https://obsdnhost.com/login` | 登录页地址 |
+| `OBSDNHOST_DASHBOARD_URL` | 否 | `https://obsdnhost.com/dashboard` | 登录后的控制台地址 |
+| `HEADLESS` | 否 | `virtual` | `virtual`（推荐，CI 无头）/ `true` / `false`（本地有显示器） |
+| `CAMOUFOX_OS` | 否 | `windows` | 伪装 OS 指纹：`windows` / `macos` / `linux` |
+| `CAMOUFOX_LOCALE` | 否 | `zh-CN` | 浏览器语言 |
+| `ENABLE_VIDEO` | 否 | `true` | 是否录屏；`false` 可关闭 |
+| `WATCHDOG_SECONDS` | 否 | `900` | 看门狗硬超时（秒），超时后强制退出并推送告警 |
+| `MAX_SERVICES` | 否 | `10` | 最多处理的 Active Services 数量 |
+| `RENEW_WAIT_SECONDS` | 否 | `45` | 点击 Renew 后等待到期时间变化的最长秒数 |
+
+### GitHub Actions 工作流额外使用
+
+| Secret / Variable | 说明 |
+| :--- | :--- |
+| `secrets.OBSDNHOST_USER` | OBSDNHOST 账号邮箱 |
+| `secrets.OBSDNHOST_PASS` | OBSDNHOST 账号密码 |
+| `secrets.WECHAT_WEBHOOK_KEY` | 企业微信机器人 Webhook Key |
+| `secrets.GOST_PROXY` | 可选，GOST 代理节点地址，例如 `relay+tls://user:pass@example.com:8443`；未配置时自动直连 |
+| `vars.CAMOUFOX_LOCALE` | 可选，覆盖浏览器语言 |
+| `vars.ENABLE_VIDEO` | 可选，设为 `false` 彻底关闭录屏 |
+
+## 🚀 本地运行
+
+需要 Python 3.11+（建议 Python 3.12）。
+
+```bash
+pip install --upgrade pip
+# 固定 camoufox==0.5.9：0.5.10b0 起内核拆分出 camoucore，行为有变动
+pip install -r requirements.txt
+python -m camoufox fetch
+
+# 如果 camoufox fetch 报 GitHub API 限流（403 rate limit exceeded）：
+# export GITHUB_TOKEN=ghp_xxx 后重试
+
+export OBSDNHOST_USER="your_email@example.com"
+export OBSDNHOST_PASS="your_password"
+export WECHAT_WEBHOOK_KEY="your_wechat_key"
+
+# 本地有显示器时可看到浏览器操作过程
+export HEADLESS=false
+python renew-auto.py
+```
+
+检查录屏 ffmpeg 是否可用（可选）：
+
+```bash
+python renew-auto.py --check-ffmpeg
+```
+
+## ☁️ GitHub Actions 自动运行
+
+仓库已内置工作流 [.github/workflows/obsdnhost-renew.yml](.github/workflows/obsdnhost-renew.yml)：
+
+- 北京时间 10:00 / 18:00 / 23:00 定时执行（UTC 02:00 / 10:00 / 15:00）；
+- 支持在 Actions 页面手动 `workflow_dispatch`；
+- 推送到 `main` 分支（且修改了脚本或工作流）时触发一次，方便验证。
+
+首次使用请到仓库 **Settings → Secrets and variables → Actions** 添加：
+
+1. `OBSDNHOST_USER`：OBSDNHOST 账号邮箱
+2. `OBSDNHOST_PASS`：OBSDNHOST 账号密码
+3. `WECHAT_WEBHOOK_KEY`：企业微信机器人 Webhook Key
+4. `GOST_PROXY`（可选）：GOST 代理节点；不填则 GitHub runner 直连
+
+也可以用脚本一次写入（值只写不可读，需要带 repo 权限的 token）：
+
+```bash
+pip install pynacl requests
+export GITHUB_TOKEN=ghp_xxx
+export OBSDNHOST_USER='you@example.com'
+export OBSDNHOST_PASS='your-password'
+export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
+python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
+```
+
+工作流会自动安装中文字体、locale、Xvfb、Camoufox（固定 `0.5.9`）、Firefox 运行库和录屏 ffmpeg，并上传以下 Artifacts：
+
+- `obsdnhost-screenshots-<run_id>-<run_attempt>`：所有调试截图，以及 `renewal_result.json` / `renewal_result.txt`；
+- `obsdnhost-video-<run_id>-<run_attempt>`：操作录屏 `videos/*.webm`。
+
+> ⚠️ GitHub Actions 的 `schedule` 在个人低活跃仓库上可能延迟数小时甚至整次跳过。
+> 工作流已多配置几个时间点兜底；如果要求更准时，可以使用外部 cron 调用
+> [trigger_workflows.py](trigger_workflows.py)（走 `workflow_dispatch` REST 接口），
+> 或使用 cron-job.org 等在线 cron 服务直接 POST：
+> `https://api.github.com/repos/tserverjs/obsdnhost-camoufox/actions/workflows/obsdnhost-renew.yml/dispatches`，
+> 请求体为 `{"ref":"main"}`，Header 携带 `Authorization: Bearer <token>`。
+
+如需调整执行频率，修改工作流中的 cron 即可。注意该站点续期逻辑可能只在临近到期时才有效；
+运行次数过多也可能产生多次续期，请根据实际续期规则设置合适频率。
+
+## 📦 推送消息示例
+
+```text
+━━━━━━━━━━━━━━━━━━━━
+🤖 OBSDNHOST 自动续期通知
+⏰ 执行时间（北京时间）：2026-12-18 20:30:00
+━━━━━━━━━━━━━━━━━━━━
+【服务 1】My Discord Bot
+📊 续期结果：✅ 续期成功
+🔄 续期前 Renewal 信息：
+   Renewal
+   Expires on Dec 19, 2026 16:17 (22 hours from now)
+🔄 续期后 Renewal 信息：
+   Renewal
+   Expires on Dec 26, 2026 16:17 (7 days from now)
+ℹ️ 说明：到期时间已延后，续期成功
+🔗 页面：https://obsdnhost.com/services/123
+━━━━━━━━━━━━━━━━━━━━
+📦 JSON 数据（txt 格式）：
+{
+  "checked_at_beijing": "2026-12-18 20:30:00",
+  "services": [
+    {
+      "service_name": "My Discord Bot",
+      "expires_before": "Expires on Dec 19, 2026 16:17 (22 hours from now)",
+      "expires_after": "Expires on Dec 26, 2026 16:17 (7 days from now)",
+      "success": true,
+      ...
+    }
+  ]
+}
+```
+
+企业微信 text 消息有 2048 字节上限，脚本会自动按字节分片发送（`（1/N）`、`（2/N）`…），避免内容过多整条发送失败。
+
+## 🩺 调试与故障排查
+
+- 所有关键步骤都会自动截图到 `screenshots/`；GitHub Actions 运行失败时可在 Artifacts 中查看。
+- 如果找不到 Manage / Renew 按钮，请查看对应截图和日志：
+  - `screenshots/login_failed.png` / `01_login_page.png` / `02_turnstile_check.png`：登录与 Turnstile；
+  - `screenshots/*_dashboard_active_services.png`：Dashboard 服务卡片；
+  - `screenshots/*_detail_before_renew.png`：详情页 Renewal 区域；
+  - `screenshots/*_final_detail.png`：续期后的页面。
+- 如果点击 Renew 后跳转到账单/结账页面，通常说明该续期需要手动支付，脚本会推送“可能需要手动支付”的说明。
+- 页面改版导致文案变化时，可调整 `renew-auto.py` 中的 `MARK_MANAGE_JS` / `EXTRACT_RENEWAL_JS` 里的按钮与字段匹配规则。
+
+## ⚠️ 说明
+
+- Camoufox 完全免费、开源，无需 license key。
+- 凭证仅从环境变量读取，不会写入代码或日志。
+- 请遵守 OBSDNHOST 的服务条款，合理设置自动续期频率。

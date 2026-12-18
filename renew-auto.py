@@ -1,0 +1,1477 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+OBSDNHOST 自动登录与服务器续期监控脚本（Camoufox 版）
+
+流程：
+1. 打开 https://obsdnhost.com/login ，输入邮箱和密码并处理 Cloudflare Turnstile；
+2. 登录后进入 Dashboard，定位 Active Services，读取服务信息并点击 Manage；
+3. 在服务详情页读取 Renewal 区域中的
+      Renewal
+      Expires on Dec 19, 2026 16:17 (22 hours from now)
+      Renew
+   点击 Renew，等待页面更新后重新读取到期时间；
+4. 对比点击前后的到期时间，判断续期是否成功；
+5. 将中文美化的结果（附带 JSON txt 数据）发送到企业微信机器人。
+
+参考项目：https://github.com/tserverjs/acl-camoufox
+（复用其 Camoufox 启动方式、Turnstile 处理、企微分片发送、看门狗等基础设施）
+"""
+
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urljoin
+
+import requests
+from camoufox.sync_api import Camoufox
+
+# ==================== 配置项 ====================
+LOGIN_URL = os.getenv("OBSDNHOST_LOGIN_URL", "https://obsdnhost.com/login")
+DASHBOARD_URL = os.getenv("OBSDNHOST_DASHBOARD_URL", "https://obsdnhost.com/dashboard")
+
+ACCOUNT_USER = os.getenv("OBSDNHOST_USER", "")
+ACCOUNT_PASS = os.getenv("OBSDNHOST_PASS", "")
+
+# 无代理可留空 ""
+PROXY_SERVER = os.getenv("PROXY_SERVER", "")
+WECHAT_WEBHOOK_KEY = os.getenv("WECHAT_WEBHOOK_KEY", "")
+
+# Camoufox 完全免费，无需 license key。
+# HEADLESS 在 GitHub Actions (Linux) 上建议设为 "virtual"：
+#   - "virtual" : Camoufox 自带虚拟显示（最稳，headless 最不易被识别）
+#   - "true"    : 纯 headless
+#   - "false"   : headed（本地有显示器时）
+CAMOUFOX_HEADLESS = os.getenv("HEADLESS", "virtual")
+# 伪装 OS 指纹。可选: "windows" / "macos" / "linux"。
+CAMOUFOX_OS = os.getenv("CAMOUFOX_OS", "windows")
+# 浏览器语言
+CAMOUFOX_LOCALE = os.getenv("CAMOUFOX_LOCALE", "zh-CN")
+
+VIDEO_DIR = "./videos"
+SCREENSHOT_DIR = "./screenshots"
+os.makedirs(VIDEO_DIR, exist_ok=True)
+os.makedirs(SCREENSHOT_DIR, exist_ok=True)
+
+# 录屏总开关：ffmpeg 不可用时会自动置 False（避免 Playwright 建 page 时直接崩溃）
+ENABLE_VIDEO = os.getenv("ENABLE_VIDEO", "true").lower() not in ("0", "false", "no")
+
+# 最多处理多少个 Active Services 服务
+MAX_SERVICES = int(os.getenv("MAX_SERVICES", "10") or "10")
+# 点击 Renew 后等待到期时间变化的最长时间（秒）
+RENEW_WAIT_SECONDS = int(os.getenv("RENEW_WAIT_SECONDS", "45") or "45")
+# 看门狗硬超时（秒）
+WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
+
+
+# ==================== Playwright 录屏 ffmpeg 预检 ====================
+def _playwright_ffmpeg_revision() -> str:
+    """从 pip 版 playwright 自带的 browsers.json 读出它绑定的 ffmpeg 版本号"""
+    try:
+        import playwright as _pw
+
+        browsers_json = os.path.join(
+            os.path.dirname(os.path.abspath(_pw.__file__)),
+            "driver",
+            "package",
+            "browsers.json",
+        )
+        with open(browsers_json, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for item in data.get("browsers", []):
+            if item.get("name") == "ffmpeg":
+                return str(item.get("revision", ""))
+    except Exception as e:
+        print(f"  ℹ️ 无法读取 playwright ffmpeg 版本号: {e}")
+    return ""
+
+
+def _ffmpeg_exe_name() -> str:
+    if sys.platform.startswith("win"):
+        return "ffmpeg-win64.exe"
+    if sys.platform == "darwin":
+        return "ffmpeg-mac"
+    return "ffmpeg-linux"
+
+
+def _browsers_base() -> str:
+    """Playwright 浏览器缓存根目录"""
+    if os.getenv("PLAYWRIGHT_BROWSERS_PATH"):
+        return os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+    return os.path.join(
+        os.path.expanduser("~"),
+        "Library/Caches/ms-playwright"
+        if sys.platform == "darwin"
+        else ".cache/ms-playwright",
+    )
+
+
+def _ffmpeg_expected_path() -> str:
+    rev = _playwright_ffmpeg_revision()
+    if not rev:
+        return ""
+    return os.path.join(_browsers_base(), f"ffmpeg-{rev}", _ffmpeg_exe_name())
+
+
+def _ffmpeg_any_installed() -> str:
+    exe = _ffmpeg_exe_name()
+    for d in sorted(glob.glob(os.path.join(_browsers_base(), "ffmpeg-*"))):
+        cand = os.path.join(d, exe)
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def ensure_playwright_ffmpeg() -> bool:
+    """确保 pip 版 playwright 能拿到它自己那份 ffmpeg，返回是否可用。"""
+    if not ENABLE_VIDEO:
+        print("ℹ️ ENABLE_VIDEO=false，已跳过录屏")
+        return False
+
+    expected = _ffmpeg_expected_path()
+    if expected and os.path.isfile(expected):
+        print(f"🎬 录屏 ffmpeg 已就绪: {expected}")
+        return True
+
+    print("🎬 未检测到 Playwright ffmpeg，尝试用 pip 版 playwright 安装...")
+    if expected:
+        print(f"   期望路径: {expected}")
+    try:
+        r = subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "ffmpeg"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if r.returncode != 0:
+            tail = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()[-3:]
+            print(f"   ⚠️ 安装返回码 {r.returncode}: {' | '.join(tail)}")
+    except Exception as e:
+        print(f"   ⚠️ 安装 ffmpeg 失败: {e}")
+
+    expected = _ffmpeg_expected_path()
+    if expected and os.path.isfile(expected):
+        print(f"🎬 ffmpeg 安装成功: {expected}")
+        return True
+
+    found = _ffmpeg_any_installed()
+    if found:
+        print(f"🎬 检测到可用 ffmpeg: {found}")
+        return True
+
+    print("⚠️ 仍不可用，自动关闭录屏（续期主流程照常运行）")
+    return False
+
+
+def _kill_stuck_browser() -> None:
+    """兜底清理残留浏览器进程（按可执行文件名精确匹配，避免误杀自身）。"""
+    if sys.platform.startswith("win"):
+        return
+    for name in ("camoufox", "firefox", "firefox-bin"):
+        try:
+            subprocess.run(
+                ["pkill", "-x", name], capture_output=True, timeout=10, check=False
+            )
+        except Exception:
+            pass
+
+
+def create_context(browser, base_kwargs: dict, video_ok: bool):
+    """创建浏览上下文；录屏失败时自动重试一次（关闭录屏）。"""
+    if not video_ok:
+        print("ℹ️ 录屏已关闭（无可用 ffmpeg），截图照常生成")
+        return browser.new_context(**base_kwargs), False
+
+    kwargs = dict(base_kwargs)
+    kwargs["record_video_dir"] = VIDEO_DIR
+    kwargs["record_video_size"] = {"width": 1280, "height": 720}
+    print("🎬 已启用操作录屏")
+    try:
+        return browser.new_context(**kwargs), True
+    except Exception as e:
+        msg = str(e)
+        print(
+            f"⚠️ 启用录屏失败，自动降级为只截图模式：{msg.splitlines()[0] if msg else e}"
+        )
+        if "ffmpeg" in msg.lower() or "executable" in msg.lower():
+            print("   ↳ 原因：Playwright 找不到它自己的 ffmpeg（npx 装的版本对不上）")
+        _kill_stuck_browser()
+        return browser.new_context(**base_kwargs), False
+
+
+# ==================== 获取北京时间 ====================
+def get_beijing_time_str() -> str:
+    """获取当前北京时间 (UTC+8) 格式化字符串"""
+    beijing_tz = timezone(timedelta(hours=8))
+    return datetime.now(beijing_tz).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ==================== Canvas 全局最顶层点击高亮特效 ====================
+INIT_CANVAS_RIPPLE_JS = """
+window.drawClickRipple = function(x, y) {
+    try {
+        let canvas = document.getElementById('global-click-ripple-canvas');
+        if (!canvas) {
+            canvas = document.createElement('canvas');
+            canvas.id = 'global-click-ripple-canvas';
+            canvas.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;';
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            document.documentElement.appendChild(canvas);
+        }
+        const ctx = canvas.getContext('2d');
+        let radius = 10;
+        let opacity = 1.0;
+
+        function animate() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            if (opacity <= 0) return;
+
+            ctx.beginPath();
+            ctx.arc(x, y, radius, 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(255, 0, 0, ${opacity * 0.5})`;
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(x, y, radius + 2, 0, Math.PI * 2);
+            ctx.strokeStyle = `rgba(255, 0, 0, ${opacity})`;
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            radius += 1.5;
+            opacity -= 0.04;
+            requestAnimationFrame(animate);
+        }
+        animate();
+    } catch(e) {
+        console.error('Ripple Canvas Error:', e);
+    }
+};
+"""
+
+
+def trigger_ripple(page, x: float, y: float):
+    """通过 Canvas 绘制全局红色透明圆圈与扩散动画"""
+    try:
+        page.evaluate(f"window.drawClickRipple && window.drawClickRipple({x}, {y})")
+    except Exception:
+        pass
+
+
+def visual_click_locator(page, locator) -> bool:
+    """带 Canvas 红色圆圈特效的模拟点击"""
+    try:
+        locator.scroll_into_view_if_needed(timeout=5000)
+        time.sleep(0.3)
+        box = locator.bounding_box()
+        if box and box["width"] > 0 and box["height"] > 0:
+            x = box["x"] + box["width"] / 2
+            y = box["y"] + box["height"] / 2
+            print(f"  🎯 触发红色圆圈高亮点击: ({x:.1f}, {y:.1f})")
+            page.mouse.move(x, y, steps=10)
+            time.sleep(0.1)
+            trigger_ripple(page, x, y)
+            time.sleep(0.15)
+            page.mouse.down()
+            time.sleep(0.08)
+            page.mouse.up()
+            time.sleep(0.2)
+            return True
+        else:
+            locator.click(force=True)
+            return True
+    except Exception as e:
+        print(f"  ⚠️ 坐标点击异常，降级原生点击: {e}")
+        try:
+            locator.click(force=True)
+            return True
+        except Exception:
+            return False
+
+
+# ==================== 工具函数 ====================
+def shot(page, name: str):
+    path = os.path.join(SCREENSHOT_DIR, f"{name}.png")
+    try:
+        page.screenshot(path=path, full_page=False)
+        print(f"📷 截图已保存: {path}")
+    except Exception as e:
+        print(f"⚠️ 截图失败 {name}: {e}")
+
+
+def body_text(page) -> str:
+    try:
+        return page.locator("body").inner_text(timeout=5000)
+    except Exception:
+        try:
+            return page.content()
+        except Exception:
+            return ""
+
+
+def normalize_url(url: str) -> str:
+    """去掉锚点与末尾斜杠，便于比较 URL。"""
+    if not url:
+        return ""
+    return url.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+
+
+def service_href(item: dict) -> str:
+    """从 Manage 元素提取可用的服务详情链接；忽略 # / javascript: 等占位 href。"""
+    raw = str((item or {}).get("href") or "").strip()
+    if not raw or raw.startswith("#") or raw.lower().startswith("javascript:"):
+        return ""
+    abs_url = normalize_url(urljoin(DASHBOARD_URL, raw))
+    if "/services/" not in abs_url:
+        return ""
+    return abs_url
+
+
+# ==================== 企微发送（自动分片） ====================
+# 企业微信机器人 text 消息 content 上限为 2048 字节（UTF-8），超了会直接报错整条发不出去。
+WECHAT_MAX_BYTES = 2000
+
+
+def _split_by_bytes(text: str, limit: int = WECHAT_MAX_BYTES) -> list:
+    """按 UTF-8 字节数切分文本，优先在换行处断开。"""
+    pieces, buf, buf_bytes = [], [], 0
+    for line in text.splitlines(keepends=True):
+        line_bytes = len(line.encode("utf-8"))
+        if line_bytes > limit:
+            if buf:
+                pieces.append("".join(buf))
+                buf, buf_bytes = [], 0
+            chunk = ""
+            for ch in line:
+                if len((chunk + ch).encode("utf-8")) > limit:
+                    pieces.append(chunk)
+                    chunk = ch
+                else:
+                    chunk += ch
+            if chunk:
+                buf, buf_bytes = [chunk], len(chunk.encode("utf-8"))
+            continue
+        if buf_bytes + line_bytes > limit:
+            pieces.append("".join(buf))
+            buf, buf_bytes = [line], line_bytes
+        else:
+            buf.append(line)
+            buf_bytes += line_bytes
+    if buf:
+        pieces.append("".join(buf))
+    return [x for x in pieces if x.strip()]
+
+
+def send_wechat(content: str) -> bool:
+    """发送企微文本消息；超过单条上限时自动分片发送。"""
+    if not WECHAT_WEBHOOK_KEY:
+        print("⚠️ 未配置 WECHAT_WEBHOOK_KEY，跳过企微通知")
+        return False
+
+    url = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={WECHAT_WEBHOOK_KEY}"
+    total_bytes = len(content.encode("utf-8"))
+    chunks = _split_by_bytes(content)
+
+    if len(chunks) > 1:
+        print(
+            f"📨 内容 {total_bytes} 字节超过单条上限 {WECHAT_MAX_BYTES}，分 {len(chunks)} 条发送"
+        )
+
+    all_ok = True
+    for idx, chunk in enumerate(chunks, 1):
+        body = chunk if len(chunks) == 1 else f"（{idx}/{len(chunks)}）\n{chunk}"
+        try:
+            resp = requests.post(
+                url,
+                json={"msgtype": "text", "text": {"content": body}},
+                timeout=15,
+            )
+            result = resp.json()
+            print(f"📤 企微响应结果[{idx}/{len(chunks)}]: {result}")
+            if result.get("errcode") != 0:
+                all_ok = False
+        except Exception as e:
+            print(f"❌ 企微发送失败[{idx}/{len(chunks)}]: {e}")
+            all_ok = False
+        if idx < len(chunks):
+            time.sleep(1)  # 避免触发企微频控（20 条/分钟）
+
+    return all_ok
+
+
+# ==================== Turnstile 验证处理 ====================
+def ensure_turnstile_passed(page, timeout: int = 40) -> bool:
+    print("🛡️ 开始进行 Turnstile 验证检查...")
+    deadline = time.time() + timeout
+    clicked = False
+
+    while time.time() < deadline:
+        # 1) 检查 Turnstile 生成的隐藏 token
+        try:
+            token_inputs = page.locator('input[name="cf-turnstile-response"]')
+            for i in range(token_inputs.count()):
+                token_val = token_inputs.nth(i).get_attribute("value")
+                if token_val and len(token_val) > 20:
+                    print("  🎉 Turnstile 验证通过（Token 已生成）")
+                    return True
+        except Exception:
+            pass
+
+        # 2) 检查 Livewire 组件的 captcha 属性（本站在 Turnstile 回调里 set('captcha', token)）
+        try:
+            captcha_ok = page.evaluate(
+                """() => {
+                    try {
+                        if (window.Livewire && typeof window.Livewire.all === 'function') {
+                            const comps = window.Livewire.all();
+                            for (const c of comps) {
+                                try {
+                                    if (typeof c.get === 'function') {
+                                        const v = c.get('captcha');
+                                        if (v && String(v).length > 20) return true;
+                                    }
+                                } catch (e) {}
+                                try {
+                                    const snap = c.snapshot || (c.$wire && c.$wire.snapshot);
+                                    const v = snap && snap.data ? snap.data.captcha : null;
+                                    if (v && String(v).length > 20) return true;
+                                } catch (e2) {}
+                            }
+                        }
+                    } catch (e3) {}
+                    return false;
+                }"""
+            )
+            if captcha_ok:
+                print("  🎉 Turnstile 验证通过（Livewire captcha 已注入）")
+                return True
+        except Exception:
+            pass
+
+        # 3) 尝试点击 Turnstile 复选框
+        if not clicked:
+            try:
+                iframe = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
+                cb = iframe.locator("input[type='checkbox']")
+                if cb.count() > 0 and cb.first.is_visible():
+                    print("  🎯 发现 Turnstile 复选框，尝试触发点击...")
+                    try:
+                        cb.first.click(timeout=5000)
+                    except Exception:
+                        visual_click_locator(page, cb.first)
+                    clicked = True
+            except Exception:
+                pass
+
+        time.sleep(1)
+
+    print("  ⚠️ Turnstile 验证超时或未生成 Token")
+    return False
+
+
+# ==================== 登录页结构探测 JS ====================
+# 在 Active Services 区块内给所有 Manage 按钮打上 data-obs-manage-idx 标记，
+# 并返回每个服务的卡片文本与链接，供后续逐个点击。
+MARK_MANAGE_JS = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    try {
+      const cs = getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
+      if (parseFloat(cs.opacity || '1') === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch (e) { return false; }
+  };
+  const RAW = (el) => {
+    if (!el) return '';
+    let t = '';
+    try { t = el.innerText || ''; } catch (e) { t = ''; }
+    if (!t) { try { t = el.textContent || ''; } catch (e2) { t = ''; } }
+    return t;
+  };
+  const T = (el) => RAW(el).replace(/\s+/g, ' ').trim();
+
+  document.querySelectorAll('[data-obs-manage-idx]').forEach(e => e.removeAttribute('data-obs-manage-idx'));
+
+  const findManage = (root) => {
+    const out = [];
+    const add = (el) => { if (el && vis(el) && out.indexOf(el) === -1) out.push(el); };
+    if (!root) return out;
+    root.querySelectorAll('a, button, [role="button"]').forEach(el => {
+      const t = T(el);
+      if (/^(manage|manage service|manage server|管理|管理服务|管理服务器)$/i.test(t)) add(el);
+    });
+    if (!out.length) {
+      root.querySelectorAll('a[href*="/services/"]').forEach(el => add(el));
+    }
+    return out;
+  };
+
+  const candidates = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,div,span,p,a,button'));
+  let heading = null;
+  for (const el of candidates) {
+    if (!vis(el)) continue;
+    if (/^(active services|活跃服务|活动服务)$/i.test(T(el))) { heading = el; break; }
+  }
+
+  let container = null;
+  if (heading) {
+    let n = heading;
+    while (n && n !== document.body) {
+      if (findManage(n).length) { container = n; break; }
+      n = n.parentElement;
+    }
+  }
+  if (!container) {
+    let best = null, bestLen = 1e9;
+    for (const el of candidates) {
+      if (!vis(el)) continue;
+      const t = T(el);
+      if (!t || t.length > 4000) continue;
+      if (/active services|活跃服务|活动服务/i.test(t) && findManage(el).length) {
+        if (t.length < bestLen) { best = el; bestLen = t.length; }
+      }
+    }
+    container = best || (heading ? heading.parentElement : null) || document.body;
+  }
+
+  let buttons = findManage(container);
+  if (!buttons.length && container !== document.body) {
+    buttons = findManage(container.parentElement || document.body);
+  }
+  if (!buttons.length) buttons = findManage(document);
+
+  const items = [];
+  buttons.slice(0, 20).forEach((btn, idx) => {
+    btn.setAttribute('data-obs-manage-idx', String(idx));
+
+    // 从按钮向上爬，找到包含服务信息的卡片（遇到包含多个 Manage 的祖先就停）
+    let card = btn;
+    let best = btn.parentElement || btn;
+    for (let depth = 0; depth < 8; depth++) {
+      const p = card.parentElement;
+      if (!p || p === document.body) break;
+      let pCount = 0;
+      p.querySelectorAll('a, button, [role="button"]').forEach(el => {
+        if (vis(el) && /^(manage|manage service|manage server|管理|管理服务|管理服务器)$/i.test(T(el))) pCount++;
+      });
+      if (pCount > 1) break;
+      const pt = T(p);
+      if (pt.length > 500) break;
+      if (pt.length >= T(btn).length) best = p;
+      card = p;
+    }
+
+    let href = btn.getAttribute('href') || '';
+    if (!href) {
+      const a = btn.querySelector('a[href]');
+      if (a) href = a.getAttribute('href') || '';
+      if (!href && btn.closest) {
+        const anc = btn.closest('a[href]');
+        if (anc) href = anc.getAttribute('href') || '';
+      }
+    }
+
+    const rawLines = RAW(best).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    items.push({
+      idx: idx,
+      button_text: T(btn),
+      href: href,
+      card_text: T(best),
+      card_lines: rawLines.slice(0, 15)
+    });
+  });
+
+  return {
+    items: items,
+    total_manage: buttons.length,
+    url: location.href,
+    container_text: T(container).slice(0, 1500)
+  };
+}
+"""
+
+# 读取服务详情页的 Renewal 区域：
+# 找到同时包含 Renewal 与 Expires on 的最小元素作为容器，提取到期时间行，
+# 并给容器内的 Renew 按钮打上 data-obs-renew-btn 标记。
+EXTRACT_RENEWAL_JS = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    try {
+      const cs = getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
+      if (parseFloat(cs.opacity || '1') === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch (e) { return false; }
+  };
+  const RAW = (el) => {
+    if (!el) return '';
+    let t = '';
+    try { t = el.innerText || ''; } catch (e) { t = ''; }
+    if (!t) { try { t = el.textContent || ''; } catch (e2) { t = ''; } }
+    return t;
+  };
+  const norm = (s) => s.replace(/\r/g, '').split('\n').map(x => x.trim()).filter(Boolean).join('\n');
+
+  const all = Array.from(document.querySelectorAll('body *'));
+  const cands = [];
+  for (const el of all) {
+    if (!vis(el)) continue;
+    const raw = RAW(el);
+    if (!raw || raw.length > 2500) continue;
+    if (/renewal|续期/i.test(raw) && /expires\s+on|到期时间|到期于/i.test(raw)) {
+      cands.push({ el: el, len: raw.length });
+    }
+  }
+  cands.sort((a, b) => a.len - b.len);
+  let container = cands.length ? cands[0].el : null;
+  let found = !!container;
+
+  if (!container) {
+    const c2 = [];
+    for (const el of all) {
+      if (!vis(el)) continue;
+      const raw = RAW(el);
+      if (raw && raw.length < 900 && /expires\s+on|到期时间|到期于/i.test(raw)) {
+        c2.push({ el: el, len: raw.length });
+      }
+    }
+    c2.sort((a, b) => a.len - b.len);
+    if (c2.length) { container = c2[0].el; found = true; }
+  }
+
+  const ctext = container ? norm(RAW(container)) : '';
+  let expiresLine = '';
+  for (const line of ctext.split('\n')) {
+    if (/expires\s+on|到期时间|到期于/i.test(line)) { expiresLine = line; break; }
+  }
+  if (!expiresLine && container) {
+    const m = RAW(container).match(/(?:Expires\s+on|到期时间[：:]?|到期于)[^\n]*/i);
+    if (m) expiresLine = m[0].trim();
+  }
+
+  document.querySelectorAll('[data-obs-renew-btn]').forEach(e => e.removeAttribute('data-obs-renew-btn'));
+  const isRenew = (el) => /^(renew(\s+(now|service|server))?|续期|续订)$/i.test(RAW(el).replace(/\s+/g, ' ').trim());
+  let btn = null;
+  if (container) {
+    const inner = Array.from(container.querySelectorAll('button, a, [role="button"]'))
+      .filter(el => vis(el) && isRenew(el));
+    if (inner.length) btn = inner[0];
+  }
+  if (!btn) {
+    const globalBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+      .filter(el => vis(el) && isRenew(el));
+    if (globalBtns.length) btn = globalBtns[0];
+  }
+  if (btn) btn.setAttribute('data-obs-renew-btn', '1');
+
+  return {
+    found: found,
+    renewal_text: ctext,
+    expires_line: expiresLine,
+    has_renew_button: !!btn,
+    renew_button_text: btn ? RAW(btn).replace(/\s+/g, ' ').trim() : '',
+    url: location.href,
+    title: document.title || '',
+    body_snippet: norm(RAW(document.body)).slice(0, 800)
+  };
+}
+"""
+
+# 点击 Renew 后如弹出确认框/原生 confirm，则标记并点击确认按钮（不点击原始 Renew 按钮，避免重复提交）
+MARK_CONFIRM_JS = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    try {
+      const cs = getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
+      if (parseFloat(cs.opacity || '1') === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch (e) { return false; }
+  };
+  const RAW = (el) => {
+    if (!el) return '';
+    let t = '';
+    try { t = el.innerText || ''; } catch (e) { t = ''; }
+    if (!t) { try { t = el.textContent || ''; } catch (e2) { t = ''; } }
+    return t;
+  };
+  const T = (el) => RAW(el).replace(/\s+/g, ' ').trim();
+
+  document.querySelectorAll('[data-obs-confirm-btn]').forEach(e => e.removeAttribute('data-obs-confirm-btn'));
+  const hard = /^(confirm|confirm renewal|confirm renew|yes|确认|确认续期|确定)$/i;
+  const inDialogWords = /^(confirm|confirm renewal|confirm renew|renew|yes|submit|continue|ok|确认|确认续期|续期|继续|确定)$/i;
+  const dialogSel = '[role="dialog"], [aria-modal="true"], .modal, .modal.show, .swal2-popup, .fixed, .dialog, .popup';
+
+  const cands = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]'))
+    .filter(el => vis(el) && !el.hasAttribute('data-obs-renew-btn'));
+
+  let chosen = null;
+  for (const el of cands) {
+    const t = T(el);
+    if (!t || !inDialogWords.test(t)) continue;
+    if (el.closest && el.closest(dialogSel)) { chosen = el; break; }
+  }
+  if (!chosen) {
+    for (const el of cands) {
+      const t = T(el);
+      if (t && hard.test(t)) { chosen = el; break; }
+    }
+  }
+  if (chosen) {
+    chosen.setAttribute('data-obs-confirm-btn', '1');
+    return { marked: true, text: T(chosen) };
+  }
+  return { marked: false };
+}
+"""
+
+# 采集页面上的提示/报错文案，方便失败时一并推送
+EXTRACT_NOTICES_JS = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    try {
+      const cs = getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
+      if (parseFloat(cs.opacity || '1') === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch (e) { return false; }
+  };
+  const RAW = (el) => {
+    if (!el) return '';
+    let t = '';
+    try { t = el.innerText || ''; } catch (e) { t = ''; }
+    if (!t) { try { t = el.textContent || ''; } catch (e2) { t = ''; } }
+    return t;
+  };
+  const out = [];
+  const sels = ['[role="alert"]', '.alert', '.swal2-popup', '.toast', '.text-red-500', '.text-red-600', '.text-danger', '[class*="error"]'];
+  for (const sel of sels) {
+    document.querySelectorAll(sel).forEach(el => {
+      if (!vis(el)) return;
+      const t = RAW(el).replace(/\s+/g, ' ').trim();
+      if (t && t.length <= 500 && out.indexOf(t) === -1) out.push(t);
+    });
+  }
+  return out.slice(0, 5);
+}
+"""
+
+
+# ==================== 登录流程 ====================
+def login(page) -> tuple:
+    """打开登录页 -> 填账号密码 -> Turnstile -> 提交登录。返回 (是否成功, 失败原因)"""
+    print(f"🌐 打开登录页: {LOGIN_URL}")
+    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(3000)
+    shot(page, "01_login_page")
+
+    email_input = page.locator("#email")
+    email_input.wait_for(state="visible", timeout=15000)
+    visual_click_locator(page, email_input)
+    email_input.fill(ACCOUNT_USER)
+    time.sleep(0.3)
+
+    password_input = page.locator("#password")
+    visual_click_locator(page, password_input)
+    password_input.fill(ACCOUNT_PASS)
+    time.sleep(0.5)
+
+    turnstile_ok = ensure_turnstile_passed(page, timeout=40)
+    shot(page, "02_turnstile_check")
+    if not turnstile_ok:
+        return False, "Cloudflare Turnstile 验证未通过"
+
+    submit_btn = page.locator('#login button[type="submit"]')
+    if submit_btn.count() == 0:
+        submit_btn = page.locator('button[type="submit"]')
+    if submit_btn.count() > 0:
+        visual_click_locator(page, submit_btn.first)
+    else:
+        password_input.press("Enter")
+
+    # 等待跳转离开登录页（或页面上出现 Active Services）
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            if "login" not in page.url.lower():
+                break
+            if re.search(r"active services|活跃服务", body_text(page), re.I):
+                break
+        except Exception:
+            pass
+        time.sleep(0.7)
+
+    page.wait_for_timeout(1500)
+    shot(page, "03_after_login")
+
+    if "login" in page.url.lower():
+        err = "登录失败，仍停留在登录页"
+        try:
+            txt = body_text(page)
+            m = re.search(
+                r"(these credentials[^\n]*|invalid[^\n]*|captcha[^\n]*|incorrect[^\n]*|error[^\n]*)",
+                txt,
+                re.I,
+            )
+            if m:
+                err += f"：{m.group(1).strip()}"
+        except Exception:
+            pass
+        return False, err
+
+    print(f"✅ 登录成功，当前页面: {page.url}")
+    return True, ""
+
+
+# ==================== Dashboard / Active Services ====================
+def load_dashboard(page) -> dict:
+    """打开 Dashboard 并标记 Active Services 下的 Manage 按钮。"""
+    print(f"📊 打开控制台: {DASHBOARD_URL}")
+    try:
+        page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=60000)
+    except Exception as e:
+        print(f"⚠️ 打开控制台异常: {e}")
+    page.wait_for_timeout(2500)
+
+    if "login" in page.url.lower():
+        return {"items": [], "login_required": True, "url": page.url}
+
+    deadline = time.time() + 20
+    last = {}
+    while time.time() < deadline:
+        try:
+            last = page.evaluate(MARK_MANAGE_JS) or {}
+            if last.get("items"):
+                break
+            txt = body_text(page)
+            if re.search(r"active services|活跃服务", txt, re.I) and last.get("total_manage", 0) > 0:
+                break
+        except Exception:
+            pass
+        time.sleep(1)
+
+    try:
+        final = page.evaluate(MARK_MANAGE_JS) or last
+    except Exception:
+        final = last
+    if "login" in page.url.lower():
+        final["login_required"] = True
+    return final or {}
+
+
+def derive_service_name(item: dict) -> str:
+    """从服务卡片文本中提取一个适合展示的服务名称。"""
+    lines = [str(x).strip() for x in (item.get("card_lines") or []) if str(x).strip()]
+    skip = re.compile(
+        r"^(manage|manage service|manage server|管理|管理服务|管理服务器|renew|renewal|active|active services|dashboard|home)$",
+        re.I,
+    )
+    for line in lines:
+        if skip.match(line):
+            continue
+        if len(line) <= 100:
+            return line
+    text = " ".join(str(item.get("card_text") or "").split())
+    return text[:80] if text else "未命名服务"
+
+
+# ==================== Renewal 解析与比较 ====================
+def parse_expiry_line(line: str) -> dict:
+    """
+    解析类似：
+        Expires on Dec 19, 2026 16:17 (22 hours from now)
+    返回 raw / absolute / relative / dt。
+    """
+    line = " ".join((line or "").split())
+    info = {"raw": line, "absolute": "", "relative": "", "dt": None}
+    if not line:
+        return info
+
+    m = re.search(r"(?:Expires\s+on|到期时间[:：]?|到期于)\s*(.+)$", line, re.I)
+    tail = m.group(1).strip() if m else line.strip()
+
+    mr = re.search(r"\(([^()]*)\)\s*$", tail)
+    if mr:
+        info["relative"] = mr.group(1).strip()
+        absolute = tail[: mr.start()].strip()
+    else:
+        absolute = tail.strip()
+    info["absolute"] = absolute
+
+    if absolute:
+        # 手动解析 "Dec 19, 2026 16:17"（不依赖系统 locale，避免中文环境下 %b 解析失败）
+        month_map = {
+            "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+        }
+        m2 = re.match(
+            r"^([A-Za-z]{3,9})\s+(\d{1,2}),\s*(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$",
+            absolute,
+        )
+        if m2:
+            mon = month_map.get(m2.group(1)[:3].lower())
+            if mon:
+                try:
+                    info["dt"] = datetime(
+                        int(m2.group(3)),
+                        mon,
+                        int(m2.group(2)),
+                        int(m2.group(4) or 0),
+                        int(m2.group(5) or 0),
+                        int(m2.group(6) or 0),
+                    )
+                except ValueError:
+                    info["dt"] = None
+
+        if info["dt"] is None:
+            for fmt in (
+                "%Y-%m-%d %H:%M",
+                "%Y-%m-%d %H:%M:%S",
+                "%d %b %Y %H:%M",
+                "%d %B %Y %H:%M",
+            ):
+                try:
+                    info["dt"] = datetime.strptime(absolute, fmt)
+                    break
+                except ValueError:
+                    continue
+    return info
+
+
+def compare_renewal(before_line: str, after_line: str) -> dict:
+    """对比续期前后的到期时间，判断是否成功。"""
+    b = parse_expiry_line(before_line)
+    a = parse_expiry_line(after_line)
+    info = {
+        "before": b["raw"],
+        "after": a["raw"],
+        "before_absolute": b["absolute"],
+        "after_absolute": a["absolute"],
+        "before_relative": b["relative"],
+        "after_relative": a["relative"],
+        "success": False,
+        "reason": "",
+    }
+    if not b["absolute"]:
+        info["reason"] = "续期前未解析到到期时间"
+        return info
+    if not a["absolute"]:
+        info["reason"] = "续期后未获取到新的到期时间"
+        return info
+
+    if b["dt"] is not None and a["dt"] is not None:
+        info["success"] = a["dt"] > b["dt"]
+        info["reason"] = "到期时间已延后，续期成功" if info["success"] else "到期时间未延后，续期未成功"
+    else:
+        info["success"] = a["absolute"] != b["absolute"]
+        info["reason"] = "到期时间文本已变化" if info["success"] else "到期时间文本未变化，续期未成功"
+    return info
+
+
+def extract_renewal_data(page) -> dict:
+    try:
+        data = page.evaluate(EXTRACT_RENEWAL_JS) or {}
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        print(f"  ⚠️ 读取 Renewal 信息失败: {e}")
+        return {}
+
+
+def wait_for_renewal_page(page, timeout: int = 25) -> dict:
+    """等详情页的 Renewal 信息渲染出来。"""
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        data = extract_renewal_data(page)
+        if data:
+            last = data
+            if data.get("found") and data.get("expires_line"):
+                return data
+        time.sleep(0.8)
+    return last
+
+
+def click_confirm_if_present(page) -> str:
+    """点击 Renew 后如出现确认弹窗，则点击确认；返回被点击按钮的文案。"""
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        try:
+            res = page.evaluate(MARK_CONFIRM_JS) or {}
+        except Exception:
+            res = {}
+        if res.get("marked"):
+            loc = page.locator('[data-obs-confirm-btn="1"]').first
+            print(f"  🎯 发现确认按钮『{res.get('text', '')}』")
+            if visual_click_locator(page, loc):
+                time.sleep(1.2)
+                return str(res.get("text") or "确认")
+        time.sleep(0.6)
+    return ""
+
+
+# ==================== 单个服务续期处理 ====================
+def make_result_base(service_name: str, url: str = "") -> dict:
+    return {
+        "service_name": service_name,
+        "url": url,
+        "renewal_before": "",
+        "renewal_after": "",
+        "expires_before": "",
+        "expires_after": "",
+        "success": False,
+        "status": "未完成",
+        "reason": "",
+        "notice": "",
+        "checked_at": get_beijing_time_str(),
+    }
+
+
+def process_service_detail(page, service_name: str, tag: str) -> dict:
+    """处理单个服务详情页：读取 Renewal -> 点击 Renew -> 对比到期时间。"""
+    result = make_result_base(service_name, page.url)
+    shot(page, f"{tag}_detail_before_renew")
+
+    data = wait_for_renewal_page(page, timeout=25)
+    if not data or not data.get("found"):
+        result["reason"] = "详情页未找到 Renewal / Expires on 信息"
+        result["url"] = page.url
+        print(f"  ⚠️ {result['reason']}")
+        return result
+
+    before_text = data.get("renewal_text", "")
+    before_expires = data.get("expires_line", "")
+    result.update(
+        {
+            "renewal_before": before_text,
+            "expires_before": before_expires,
+            "url": data.get("url") or page.url,
+        }
+    )
+    print("  ℹ️ 续期前 Renewal 信息:")
+    for line in (before_text or "").splitlines():
+        print(f"     {line}")
+
+    if not before_expires:
+        result["reason"] = "未从 Renewal 区域解析到 Expires on 到期时间"
+        print(f"  ⚠️ {result['reason']}")
+        return result
+
+    # 有些页面 Renew 按钮会稍晚渲染，找不到时再等一会儿重试一次
+    if not data.get("has_renew_button"):
+        page.wait_for_timeout(2500)
+        data2 = extract_renewal_data(page)
+        if data2.get("has_renew_button"):
+            data = data2
+            before_text = data.get("renewal_text", before_text)
+            before_expires = data.get("expires_line", before_expires)
+            result.update(
+                {
+                    "renewal_before": before_text,
+                    "expires_before": before_expires,
+                    "url": data.get("url") or result["url"],
+                }
+            )
+        else:
+            result["reason"] = "未找到 Renew 按钮"
+            shot(page, f"{tag}_renew_button_missing")
+            print(f"  ⚠️ {result['reason']}")
+            return result
+
+    # 点击 Renew
+    print("  👆 点击 Renew 按钮...")
+    renew_btn = page.locator('[data-obs-renew-btn="1"]').first
+    if not visual_click_locator(page, renew_btn):
+        result["reason"] = "点击 Renew 按钮失败"
+        print(f"  ⚠️ {result['reason']}")
+        return result
+
+    page.wait_for_timeout(2000)
+    shot(page, f"{tag}_after_click_renew")
+
+    clicked_confirm = click_confirm_if_present(page)
+    if clicked_confirm:
+        print(f"  👆 已点击确认按钮: {clicked_confirm}")
+        page.wait_for_timeout(1500)
+        shot(page, f"{tag}_after_confirm")
+
+    # 等待到期时间变化；期间必要时刷新详情页
+    deadline = time.time() + RENEW_WAIT_SECONDS
+    next_reload = time.time() + 8
+    last = {}
+    success_seen = False
+
+    while time.time() < deadline:
+        page.wait_for_timeout(1200)
+        cur = extract_renewal_data(page)
+        if cur:
+            last = cur
+            if cur.get("found") and cur.get("expires_line"):
+                cmp = compare_renewal(before_expires, cur.get("expires_line"))
+                if cmp.get("success"):
+                    success_seen = True
+                    result["renewal_after"] = cur.get("renewal_text", "")
+                    result["expires_after"] = cur.get("expires_line", "")
+                    result["url"] = cur.get("url") or page.url
+                    break
+
+        # 如果跳到了账单/结账页，通常需要手动支付，提前结束等待
+        if re.search(r"/(invoices?|checkout|cart)(/|$|\?)", page.url, re.I):
+            result["reason"] = "点击 Renew 后跳转到账单/结账页面，可能需要手动支付"
+            break
+
+        if time.time() >= next_reload:
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(1500)
+            except Exception as e:
+                print(f"  ⚠️ 刷新详情页失败: {e}")
+            next_reload = time.time() + 10
+
+    # 最终再读一次页面（确保拿到最新的 Renewal 信息）
+    try:
+        final = wait_for_renewal_page(page, timeout=10)
+        if final and final.get("found"):
+            last = final
+    except Exception:
+        pass
+
+    after_text = (last or {}).get("renewal_text", "")
+    after_expires = (last or {}).get("expires_line", "")
+    if after_text:
+        result["renewal_after"] = after_text
+        result["expires_after"] = after_expires
+        result["url"] = (last or {}).get("url") or page.url
+
+    if after_expires:
+        cmp = compare_renewal(before_expires, after_expires)
+        result["success"] = bool(cmp.get("success"))
+        result["reason"] = cmp.get("reason", "")
+        if success_seen:
+            result["success"] = True
+    elif success_seen:
+        result["success"] = True
+    else:
+        result["success"] = False
+        if not result.get("reason"):
+            result["reason"] = "续期后未获取到到期时间"
+
+    result["status"] = "续期成功" if result["success"] else "续期未成功"
+    if result["success"]:
+        result["reason"] = result.get("reason") or "到期时间已延后，续期成功"
+
+    try:
+        notices = page.evaluate(EXTRACT_NOTICES_JS) or []
+        if notices:
+            result["notice"] = "；".join(str(x) for x in notices if x)[:500]
+    except Exception:
+        pass
+
+    result["checked_at"] = get_beijing_time_str()
+    print(f"  📊 续期结果: {result['status']}")
+    print(f"  🔄 续期前: {result['expires_before']}")
+    print(f"  🔄 续期后: {result['expires_after'] or '未获取到'}")
+    if result.get("reason"):
+        print(f"  ℹ️ 说明: {result['reason']}")
+    shot(page, f"{tag}_final_detail")
+    return result
+
+
+# ==================== 消息美化 ====================
+def format_wechat_message(results: list, beijing_time_str: str) -> str:
+    """把结果格式化为中文美化文本 + JSON txt 数据。"""
+    lines = [
+        "━━━━━━━━━━━━━━━━━━━━",
+        "🤖 OBSDNHOST 自动续期通知",
+        f"⏰ 执行时间（北京时间）：{beijing_time_str}",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+
+    for i, r in enumerate(results, 1):
+        ok = bool(r.get("success"))
+        lines.append(f"【服务 {i}】{r.get('service_name') or '未命名服务'}")
+        lines.append(f"📊 续期结果：{'✅ 续期成功' if ok else '❌ 续期未成功'}")
+
+        before = (r.get("renewal_before") or "未获取到").strip()
+        after = (r.get("renewal_after") or "未获取到").strip()
+        lines.append("🔄 续期前 Renewal 信息：")
+        for x in before.splitlines():
+            lines.append(f"   {x}")
+        lines.append("🔄 续期后 Renewal 信息：")
+        for x in after.splitlines():
+            lines.append(f"   {x}")
+
+        if r.get("reason"):
+            lines.append(f"ℹ️ 说明：{r['reason']}")
+        if r.get("notice"):
+            lines.append(f"⚠️ 页面提示：{r['notice']}")
+        if r.get("url"):
+            lines.append(f"🔗 页面：{r['url']}")
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+
+    lines.append("📦 JSON 数据（txt 格式）：")
+    payload = {"checked_at_beijing": beijing_time_str, "services": results}
+    lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
+    return "\n".join(lines)
+
+
+def save_result_files(results: list, beijing_time_str: str, message: str):
+    """将 JSON 与可读文本落盘，随 GitHub Actions artifact 上传。"""
+    try:
+        payload = {"checked_at_beijing": beijing_time_str, "services": results}
+        json_path = os.path.join(SCREENSHOT_DIR, "renewal_result.json")
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        txt_path = os.path.join(SCREENSHOT_DIR, "renewal_result.txt")
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.write(message)
+        print(f"📝 结果已保存: {json_path} / {txt_path}")
+    except Exception as e:
+        print(f"⚠️ 保存结果文件失败: {e}")
+
+
+# ==================== 看门狗 ====================
+def _start_watchdog() -> threading.Timer:
+    """超时后强杀浏览器并退出，避免静默卡死"""
+
+    def _boom():
+        print(f"\n⏰ 看门狗触发：脚本运行超过 {WATCHDOG_SECONDS}s，强制中止！", flush=True)
+        _kill_stuck_browser()
+        try:
+            send_wechat(
+                f"❌ OBSDNHOST 续期脚本超时中止\n\n运行超过 {WATCHDOG_SECONDS}s 仍无结果。\n"
+                f"⏰ 北京时间：{get_beijing_time_str()}"
+            )
+        except Exception:
+            pass
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(3)
+
+    t = threading.Timer(WATCHDOG_SECONDS, _boom)
+    t.daemon = True
+    t.start()
+    return t
+
+
+# ==================== 主流程 ====================
+def main():
+    beijing_now = get_beijing_time_str()
+    print(f"⏰ 开始运行（北京时间）：{beijing_now}")
+
+    if not ACCOUNT_USER or not ACCOUNT_PASS:
+        msg = "❌ OBSDNHOST 续期脚本未配置账号，请设置 OBSDNHOST_USER / OBSDNHOST_PASS"
+        print(msg)
+        send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
+        sys.exit(2)
+
+    # 解析 Camoufox 的 headless 取值
+    if CAMOUFOX_HEADLESS.lower() == "false":
+        headless_opt: object = False
+    elif CAMOUFOX_HEADLESS.lower() == "true":
+        headless_opt = True
+    else:
+        headless_opt = CAMOUFOX_HEADLESS  # 例如 "virtual"
+
+    launch_kwargs = {
+        "headless": headless_opt,
+        "humanize": True,
+        "os": CAMOUFOX_OS,
+        "locale": CAMOUFOX_LOCALE,
+        "geoip": bool(PROXY_SERVER),
+        "canvas_noise": True,
+        "i_know_what_im_doing": True,
+    }
+    launch_kwargs["firefox_user_prefs"] = {
+        "intl.locale.requested": CAMOUFOX_LOCALE,
+        "intl.accept_languages": f"{CAMOUFOX_LOCALE},{CAMOUFOX_LOCALE.split('-')[0]}",
+    }
+    if PROXY_SERVER:
+        launch_kwargs["proxy"] = {"server": PROXY_SERVER}
+
+    video_ok = ensure_playwright_ffmpeg()
+    results = []
+    page = None
+    fatal_exc = None
+
+    def _on_dialog(dialog):
+        try:
+            print(f"  💬 原生弹窗: {dialog.message}")
+            dialog.accept()
+        except Exception:
+            pass
+
+    try:
+        with Camoufox(**launch_kwargs) as browser:
+            context, video_ok = create_context(
+                browser,
+                {
+                    "viewport": {"width": 1920, "height": 1080},
+                    "locale": CAMOUFOX_LOCALE,
+                    "extra_http_headers": {
+                        "Accept-Language": f"{CAMOUFOX_LOCALE},"
+                        f"{CAMOUFOX_LOCALE.split('-')[0]};q=0.9"
+                    },
+                },
+                video_ok,
+            )
+            context.add_init_script(INIT_CANVAS_RIPPLE_JS)
+            page = context.new_page()
+            page.on("dialog", _on_dialog)
+
+            login_ok, login_err = login(page)
+            if not login_ok:
+                r = make_result_base("登录", page.url if page else LOGIN_URL)
+                r["reason"] = login_err
+                r["status"] = "登录失败"
+                results.append(r)
+                shot(page, "login_failed")
+            else:
+                processed_urls = set()
+                cursor = 0
+
+                for round_idx in range(MAX_SERVICES):
+                    dash = load_dashboard(page)
+                    if dash.get("login_required"):
+                        r = make_result_base("会话", page.url)
+                        r["reason"] = "登录会话已过期，无法继续访问控制台"
+                        r["status"] = "会话失效"
+                        results.append(r)
+                        break
+
+                    items = dash.get("items") or []
+                    if not items:
+                        if not results:
+                            r = make_result_base("Active Services", DASHBOARD_URL)
+                            r["reason"] = "未在 Active Services 下找到 Manage 按钮"
+                            r["status"] = "未找到服务"
+                            results.append(r)
+                        break
+
+                    # 选择一个尚未处理过的服务
+                    pick = None
+                    pick_pos = -1
+                    for pos, it in enumerate(items):
+                        href = service_href(it)
+                        if href:
+                            if href in processed_urls:
+                                continue
+                        elif pos < cursor:
+                            continue
+                        pick = it
+                        pick_pos = pos
+                        break
+
+                    if pick is None:
+                        break
+
+                    service_name = derive_service_name(pick)
+                    print(f"🔎 处理 Active Services 服务: {service_name}")
+                    shot(page, f"{round_idx + 1:02d}_dashboard_active_services")
+
+                    manage_loc = page.locator(
+                        f'[data-obs-manage-idx="{pick.get("idx")}"]'
+                    ).first
+                    clicked = visual_click_locator(page, manage_loc)
+                    if not clicked:
+                        r = make_result_base(service_name, page.url)
+                        r["reason"] = f"点击 Manage 按钮失败（idx={pick.get('idx')}）"
+                        results.append(r)
+                        cursor = pick_pos + 1
+                        pick_href = service_href(pick)
+                        if pick_href:
+                            processed_urls.add(pick_href)
+                        continue
+
+                    page.wait_for_timeout(2000)
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(1200)
+
+                    res = process_service_detail(page, service_name, f"{round_idx + 1:02d}")
+                    results.append(res)
+
+                    detail_url = normalize_url(page.url)
+                    if "/services/" in detail_url:
+                        processed_urls.add(detail_url)
+                    pick_href = service_href(pick)
+                    if pick_href:
+                        processed_urls.add(pick_href)
+                    cursor = pick_pos + 1
+                    page.wait_for_timeout(800)
+
+            # 视频在 context 关闭时生成，稍等录制收尾
+            try:
+                page.wait_for_timeout(2000)
+            except Exception:
+                pass
+
+    except Exception as e:
+        fatal_exc = e
+        print(f"❌ 运行发生异常: {e}")
+        r = make_result_base("运行异常", page.url if page else "")
+        r["reason"] = str(e)
+        r["status"] = "运行异常"
+        results.append(r)
+    finally:
+        _kill_stuck_browser()
+
+    # 统一生成消息、保存文件并发送
+    now_str = get_beijing_time_str()
+    if not results:
+        r = make_result_base("OBSDNHOST", "")
+        r["reason"] = "未执行任何续期操作"
+        r["status"] = "无结果"
+        results.append(r)
+    message = format_wechat_message(results, now_str)
+    print("📤 即将发送的推送文本:\n" + message)
+    save_result_files(results, now_str, message)
+    send_wechat(message)
+
+    if fatal_exc is not None:
+        raise fatal_exc
+
+    videos = sorted(glob.glob(os.path.join(VIDEO_DIR, "*.webm")))
+    if videos:
+        for v in videos:
+            print(f"🎬 运行视频已生成: {v}")
+    elif video_ok:
+        print("ℹ️ 本次未生成视频文件（录屏被禁用或时长过短）")
+
+    print("✅ OBSDNHOST 续期流程结束！")
+
+
+if __name__ == "__main__":
+    # 自检模式：只检查录屏 ffmpeg 是否可用
+    if "--check-ffmpeg" in sys.argv:
+        print("=" * 60)
+        print(f"Python: {sys.version.split()[0]}  Platform: {sys.platform}")
+        print(f"缓存存放目录: {_browsers_base()}")
+        print(f"期望 ffmpeg 版本号: {_playwright_ffmpeg_revision() or '(读取失败)'}")
+        print(f"期望 ffmpeg 路径: {_ffmpeg_expected_path() or '(未知)'}")
+        print(f"已存在的 ffmpeg 目录: {glob.glob(os.path.join(_browsers_base(), 'ffmpeg-*'))}")
+        print(f"扫描到的可执行文件: {_ffmpeg_any_installed() or '(无)'}")
+        ok = ensure_playwright_ffmpeg()
+        print("=" * 60)
+        print("✅ 录屏可用" if ok else "⚠️ 录屏不可用（脚本会自动降级为只截图）")
+        sys.exit(0 if ok else 1)
+
+    _start_watchdog()
+    main()
