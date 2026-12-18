@@ -409,74 +409,152 @@ def send_wechat(content: str) -> bool:
 
 
 # ==================== Turnstile 验证处理 ====================
-def ensure_turnstile_passed(page, timeout: int = 40) -> bool:
+def get_turnstile_token(page) -> str:
+    """读取 Turnstile 生成的 token（不依赖 window.turnstile 是否可见）。"""
+    try:
+        token_inputs = page.locator(
+            'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+        )
+        for i in range(token_inputs.count()):
+            token_val = token_inputs.nth(i).get_attribute("value") or ""
+            if len(token_val) > 20:
+                return token_val
+    except Exception:
+        pass
+
+    try:
+        token = page.evaluate(
+            """() => {
+                try {
+                    if (typeof turnstile !== 'undefined' && turnstile &&
+                        typeof turnstile.getResponse === 'function') {
+                        const id = window['turnstileWidget_login'];
+                        if (id !== null && id !== undefined) {
+                            const r = turnstile.getResponse(id);
+                            if (r && String(r).length > 20) return String(r);
+                        }
+                    }
+                } catch (e) {}
+                return '';
+            }"""
+        )
+        return token or ""
+    except Exception:
+        return ""
+
+
+def ensure_turnstile_passed(page, timeout: int = 60) -> bool:
+    """
+    等待并完成 Turnstile 验证。
+
+    注意：本站 Turnstile 的 iframe 位于 Shadow DOM 中，普通的
+    `page.locator('iframe[src*=challenges.cloudflare.com]')` 和
+    `page.frame_locator(...)` 都找不到它；但 `page.frames` 里可以拿到这个 frame。
+    因此这里遍历 page.frames 找到 challenges.cloudflare.com 的 Turnstile frame，
+    点击其 body 内复选框常见坐标，并持续检查隐藏 input `cf-turnstile-response`
+    是否已写入 token。
+    """
     print("🛡️ 开始进行 Turnstile 验证检查...")
     deadline = time.time() + timeout
-    clicked = False
+    last_click = {}
+    last_debug = 0.0
+    click_positions = [{"x": 30, "y": 32}, {"x": 45, "y": 32}, {"x": 60, "y": 32}]
 
     while time.time() < deadline:
-        # 1) 检查 Turnstile 生成的隐藏 token
-        try:
-            token_inputs = page.locator('input[name="cf-turnstile-response"]')
-            for i in range(token_inputs.count()):
-                token_val = token_inputs.nth(i).get_attribute("value")
-                if token_val and len(token_val) > 20:
-                    print("  🎉 Turnstile 验证通过（Token 已生成）")
-                    return True
-        except Exception:
-            pass
+        # 1) 检查隐藏 input / 回调 token
+        if get_turnstile_token(page):
+            print("  🎉 Turnstile 验证通过（Token 已生成）")
+            return True
 
-        # 2) 检查 Livewire 组件的 captcha 属性（本站在 Turnstile 回调里 set('captcha', token)）
+        # 2) 找到 Turnstile 的 frame（跳过 tawk.to 等其它 iframe）
+        cf_frames = []
         try:
-            captcha_ok = page.evaluate(
-                """() => {
-                    try {
-                        if (window.Livewire && typeof window.Livewire.all === 'function') {
-                            const comps = window.Livewire.all();
-                            for (const c of comps) {
-                                try {
-                                    if (typeof c.get === 'function') {
-                                        const v = c.get('captcha');
-                                        if (v && String(v).length > 20) return true;
-                                    }
-                                } catch (e) {}
-                                try {
-                                    const snap = c.snapshot || (c.$wire && c.$wire.snapshot);
-                                    const v = snap && snap.data ? snap.data.captcha : null;
-                                    if (v && String(v).length > 20) return true;
-                                } catch (e2) {}
-                            }
-                        }
-                    } catch (e3) {}
-                    return false;
-                }"""
+            for f in page.frames:
+                url = getattr(f, "url", "") or ""
+                if "challenges.cloudflare.com" not in url:
+                    continue
+                if (
+                    "turnstile" in url
+                    or "cf-chl" in url
+                    or (getattr(f, "name", "") or "").startswith("cf-chl")
+                ):
+                    cf_frames.append(f)
+            if not cf_frames:
+                cf_frames = [
+                    f for f in page.frames
+                    if "challenges.cloudflare.com" in (getattr(f, "url", "") or "")
+                ]
+        except Exception:
+            cf_frames = []
+
+        for frame in cf_frames:
+            key = (
+                getattr(frame, "name", "") or "",
+                (getattr(frame, "url", "") or "")[:160],
             )
-            if captcha_ok:
-                print("  🎉 Turnstile 验证通过（Livewire captcha 已注入）")
-                return True
-        except Exception:
-            pass
+            now = time.time()
+            if now - last_click.get(key, 0.0) < 3.0:
+                continue
 
-        # 3) 尝试点击 Turnstile 复选框
-        if not clicked:
-            try:
-                iframe = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
-                cb = iframe.locator("input[type='checkbox']")
-                if cb.count() > 0 and cb.first.is_visible():
-                    print("  🎯 发现 Turnstile 复选框，尝试触发点击...")
+            clicked = False
+            # 2a) 如果页面已经出现 checkbox / label，优先直接点击
+            for sel in ('input[type="checkbox"]', '[role="checkbox"]', "label"):
+                try:
+                    loc = frame.locator(sel)
+                    if loc.count() > 0:
+                        loc.first.click(timeout=3000, force=True)
+                        print(f"  🎯 已点击 Turnstile 复选框（{sel}）")
+                        clicked = True
+                        break
+                except Exception:
+                    pass
+
+            # 2b) 否则点击 iframe 内复选框常见坐标
+            if not clicked:
+                try:
+                    body = frame.locator("body")
+                    if body.count() > 0:
+                        print("  🎯 点击 Turnstile 组件区域，等待验证…")
+                        for pos in click_positions:
+                            try:
+                                body.click(position=pos, timeout=2000)
+                            except Exception:
+                                pass
+                            time.sleep(0.3)
+                            if get_turnstile_token(page):
+                                print("  🎉 Turnstile 验证通过（Token 已生成）")
+                                return True
+                except Exception as e:
+                    print(f"  ℹ️ Turnstile 点击尝试失败: {e}")
+            last_click[key] = time.time()
+
+        # 3) 每 5 秒打印一次诊断信息，便于排查 Cloudflare 是否只显示“Checking your Browser…”
+        if time.time() - last_debug >= 5:
+            last_debug = time.time()
+            info = []
+            for f in cf_frames:
+                try:
+                    txt = ""
                     try:
-                        cb.first.click(timeout=5000)
+                        txt = (f.locator("body").inner_text(timeout=800) or "")[:80]
                     except Exception:
-                        visual_click_locator(page, cb.first)
-                    clicked = True
-            except Exception:
-                pass
+                        pass
+                    info.append(
+                        {
+                            "name": getattr(f, "name", ""),
+                            "title": f.title() if hasattr(f, "title") else "",
+                            "text": txt,
+                        }
+                    )
+                except Exception:
+                    pass
+            token_len = len(get_turnstile_token(page))
+            print(f"  ℹ️ Turnstile 状态: frames={len(cf_frames)} token_len={token_len} {info}")
 
         time.sleep(1)
 
     print("  ⚠️ Turnstile 验证超时或未生成 Token")
     return False
-
 
 # ==================== 登录页结构探测 JS ====================
 # 在 Active Services 区块内给所有 Manage 按钮打上 data-obs-manage-idx 标记，
@@ -794,7 +872,7 @@ def login(page) -> tuple:
     password_input.fill(ACCOUNT_PASS)
     time.sleep(0.5)
 
-    turnstile_ok = ensure_turnstile_passed(page, timeout=40)
+    turnstile_ok = ensure_turnstile_passed(page, timeout=60)
     shot(page, "02_turnstile_check")
     if not turnstile_ok:
         return False, "Cloudflare Turnstile 验证未通过"
