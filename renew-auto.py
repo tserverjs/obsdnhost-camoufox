@@ -325,6 +325,33 @@ def normalize_url(url: str) -> str:
     return url.split("#", 1)[0].split("?", 1)[0].rstrip("/")
 
 
+def finalize_video(run_start_ts: float = None) -> list:
+    """
+    把本次运行最新生成的 .webm 重命名为固定文件名 obsdnhost-renew.webm，
+    方便在 Actions Artifacts 中下载与播放（只处理本次运行生成的文件）。
+    """
+    files = [p for p in glob.glob(os.path.join(VIDEO_DIR, "*.webm")) if os.path.isfile(p)]
+    if not files:
+        return []
+    if run_start_ts is not None:
+        recent = [p for p in files if os.path.getmtime(p) >= run_start_ts - 3]
+        if recent:
+            files = recent
+    files.sort(key=os.path.getmtime)
+    src = files[-1]
+    dst = os.path.join(VIDEO_DIR, "obsdnhost-renew.webm")
+    try:
+        if os.path.abspath(src) != os.path.abspath(dst):
+            if os.path.exists(dst):
+                os.remove(dst)
+            os.rename(src, dst)
+        print(f"🎬 运行视频已保存: {dst}")
+        return [dst]
+    except Exception as e:
+        print(f"⚠️ 重命名录屏失败，保留原文件: {src} ({e})")
+        return [src]
+
+
 def service_href(item: dict) -> str:
     """从 Manage 元素提取可用的服务详情链接；忽略 # / javascript: 等占位 href。"""
     raw = str((item or {}).get("href") or "").strip()
@@ -855,7 +882,7 @@ EXTRACT_NOTICES_JS = r"""
     document.querySelectorAll(sel).forEach(el => {
       if (!vis(el)) return;
       const t = RAW(el).replace(/\s+/g, ' ').trim();
-      if (t && t.length <= 500 && out.indexOf(t) === -1) out.push(t);
+      if (t && t.length >= 3 && t.length <= 500 && !/^\d+$/.test(t) && out.indexOf(t) === -1) out.push(t);
     });
   }
   return out.slice(0, 5);
@@ -1407,6 +1434,7 @@ def _start_watchdog() -> threading.Timer:
 
 # ==================== 主流程 ====================
 def main():
+    run_start_ts = time.time()
     beijing_now = get_beijing_time_str()
     print(f"⏰ 开始运行（北京时间）：{beijing_now}")
 
@@ -1587,7 +1615,7 @@ def main():
     if fatal_exc is not None:
         raise fatal_exc
 
-    videos = sorted(glob.glob(os.path.join(VIDEO_DIR, "*.webm")))
+    videos = finalize_video(run_start_ts)
     if videos:
         for v in videos:
             print(f"🎬 运行视频已生成: {v}")

@@ -4,7 +4,7 @@
 
 ## ✨ 功能流程
 
-1. 打开 <https://obsdnhost.com/login>，填写邮箱、密码，处理 Cloudflare Turnstile，完成登录。
+1. 打开 <https://obsdnhost.com/login>，填写邮箱、密码，处理登录页的 Cloudflare Turnstile，完成登录。
 2. 登录后进入 Dashboard，定位 **Active Services** 区域，读取服务卡片信息，并点击 **Manage** 按钮进入服务器详情页。
 3. 在详情页读取 Renewal 区域：
 
@@ -15,7 +15,7 @@
    Renew
    ```
 
-4. 记录点击 Renew 前的到期时间，点击 **Renew**（如出现确认框会自动确认），等待页面更新并重新读取到期时间。
+4. 记录点击 Renew 前的到期时间。**服务详情页的免费续期表单（`#free-renewal`）还有一个独立的 Turnstile**，脚本会先完成该验证，再点击 **Renew**（如出现确认框会自动确认），等待页面更新并重新读取到期时间。
 5. 对比点击前后的 `Expires on ...` 绝对时间（忽略 `(22 hours from now)` 这类相对时间变化）：
 
    - 新到期时间晚于旧到期时间 → **续期成功**；
@@ -23,6 +23,14 @@
 6. 将结果格式化为中文美化文本 + JSON txt 数据，发送到企业微信机器人，并保存到 `screenshots/renewal_result.json` / `screenshots/renewal_result.txt`。
 
 > 页面上如果存在多个 Active Services，脚本会依次处理（默认最多 `MAX_SERVICES=10` 个），并在一条推送中汇总所有服务的结果。
+
+## ✅ 实测验证
+
+已在 GitHub Actions 上实测通过完整链路：登录 → 处理 Turnstile → Dashboard 的 Active Services → Manage → 读取 Renewal / Expires on → 处理续期表单的第二个 Turnstile → 点击 Renew → 到期时间延后（续期成功）。
+
+> 关键点：
+> - 登录页的 Turnstile iframe 在 Shadow DOM 中，CSS 选择器定位不到，脚本通过 `page.frames` + 隐藏 input token 处理；
+> - 服务详情页的免费续期表单（`#free-renewal`）还有**第二个 Turnstile**，点击 Renew 前必须通过，否则会提示 `The CAPTCHA is required.`。
 
 ## 📁 目录结构
 
@@ -103,7 +111,7 @@ python renew-auto.py --check-ffmpeg
 
 仓库已内置工作流 [.github/workflows/obsdnhost-renew.yml](.github/workflows/obsdnhost-renew.yml)：
 
-- 北京时间 10:00 / 18:00 / 23:00 定时执行（UTC 02:00 / 10:00 / 15:00）；
+- 每天北京时间 10:00（UTC 02:00）定时执行一次；
 - 支持在 Actions 页面手动 `workflow_dispatch`；
 - 推送到 `main` 分支（且修改了脚本或工作流）时触发一次，方便验证。
 
@@ -128,14 +136,15 @@ python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
 工作流会自动安装中文字体、locale、Xvfb、Camoufox（固定 `0.5.9`）、Firefox 运行库和录屏 ffmpeg，并上传以下 Artifacts：
 
 - `obsdnhost-screenshots-<run_id>-<run_attempt>`：所有调试截图，以及 `renewal_result.json` / `renewal_result.txt`；
-- `obsdnhost-video-<run_id>-<run_attempt>`：操作录屏 `videos/*.webm`。
+- `obsdnhost-video-<run_id>-<run_attempt>`：操作录屏 `videos/obsdnhost-renew.webm`。
 
 > ⚠️ GitHub Actions 的 `schedule` 在个人低活跃仓库上可能延迟数小时甚至整次跳过。
-> 工作流已多配置几个时间点兜底；如果要求更准时，可以使用外部 cron 调用
+> 如果要求更准时，可以使用外部 cron 调用
 > [trigger_workflows.py](trigger_workflows.py)（走 `workflow_dispatch` REST 接口），
 > 或使用 cron-job.org 等在线 cron 服务直接 POST：
 > `https://api.github.com/repos/tserverjs/obsdnhost-camoufox/actions/workflows/obsdnhost-renew.yml/dispatches`，
 > 请求体为 `{"ref":"main"}`，Header 携带 `Authorization: Bearer <token>`。
+> 不建议配置过于频繁的 cron，避免同一服务在可续期期间被重复续期。
 
 如需调整执行频率，修改工作流中的 cron 即可。注意该站点续期逻辑可能只在临近到期时才有效；
 运行次数过多也可能产生多次续期，请根据实际续期规则设置合适频率。
@@ -183,6 +192,7 @@ python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
   - `screenshots/*_dashboard_active_services.png`：Dashboard 服务卡片；
   - `screenshots/*_detail_before_renew.png`：详情页 Renewal 区域；
   - `screenshots/*_final_detail.png`：续期后的页面。
+- 如果点击 Renew 后页面提示 `The CAPTCHA is required.`，说明续期表单的 Turnstile 没有通过。脚本会自动定位 `#free-renewal` 表单内的第二个 Turnstile（iframe 在 Shadow DOM 中，需通过 `page.frames` 处理），通过隐藏 input `cf-turnstile-response` 检查 token。
 - 如果点击 Renew 后跳转到账单/结账页面，通常说明该续期需要手动支付，脚本会推送“可能需要手动支付”的说明。
 - 页面改版导致文案变化时，可调整 `renew-auto.py` 中的 `MARK_MANAGE_JS` / `EXTRACT_RENEWAL_JS` 里的按钮与字段匹配规则。
 

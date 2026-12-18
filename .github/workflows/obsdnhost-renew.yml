@@ -2,12 +2,10 @@ name: 🖥️ OBSDNHOST 自动续期（Camoufox 免费版）
 
 on:
   schedule:
-    # GitHub 原生 schedule 在个人低活跃仓库上会被延迟甚至整次跳过，
-    # 这里多设几个时间点提高命中率；更稳定的定时可用 trigger_workflows.py 走 workflow_dispatch。
-    # 北京时间 10:00 / 18:00 / 23:00
+    # 每天 UTC 02:00 = 北京时间 10:00 执行一次。
+    # 说明：GitHub 原生 schedule 在个人低活跃仓库上可能延迟或跳过；
+    # 如果需要更准时，可用 trigger_workflows.py 通过外部 cron 调用 workflow_dispatch。
     - cron: '0 2 * * *'
-    - cron: '0 10 * * *'
-    - cron: '0 15 * * *'
   workflow_dispatch:      # 支持在 Actions 页面手动触发
   push:                   # 推送代码即触发一次，方便验证修复是否生效
     branches: [main]
@@ -139,6 +137,14 @@ jobs:
           echo "🀄 浏览器语言: ${CAMOUFOX_LOCALE}"
           echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
           python renew-auto.py
+
+      - name: 🔎 检查截图与录屏文件
+        if: always()
+        run: |
+          echo "--- screenshots ---"
+          ls -lh screenshots/ 2>/dev/null || true
+          echo "--- videos ---"
+          ls -lh videos/ 2>/dev/null || true
 
       - name: 📷 上传调试截图与结果文件
         if: always()
