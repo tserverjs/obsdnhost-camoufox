@@ -1002,6 +1002,9 @@ def derive_service_name(item: dict) -> str:
     for line in lines:
         if skip.match(line):
             continue
+        # 跳过纯数字/计数字样（例如 Active Services 数量角标 "1"），避免服务名变成单个数字
+        if re.fullmatch(r"[\d\s]+", line):
+            continue
         if len(line) <= 100:
             return line
     text = " ".join(str(item.get("card_text") or "").split())
@@ -1101,6 +1104,100 @@ def compare_renewal(before_line: str, after_line: str) -> dict:
     return info
 
 
+_RELATIVE_UNIT_SECONDS = {
+    "second": 1,
+    "minute": 60,
+    "hour": 3600,
+    "day": 86400,
+    "week": 604800,
+    "month": 2592000,
+    "year": 31536000,
+}
+
+
+def parse_relative_seconds(text: str):
+    """解析 Renewal 中的相对时间（如 '6 days from now' / '3 hours ago'）为秒数；失败返回 None。"""
+    t = " ".join((text or "").lower().split())
+    if not t:
+        return None
+    future = "from now" in t
+    past = "ago" in t
+    if not future and not past:
+        return None
+    m = re.search(r"(\d+|a|an)\s*(second|minute|hour|day|week|month|year)s?", t)
+    if m:
+        num = 1 if m.group(1) in ("a", "an") else int(m.group(1))
+        unit = m.group(2)
+    elif "few seconds" in t:
+        num, unit = 1, "second"
+    else:
+        return None
+    seconds = num * _RELATIVE_UNIT_SECONDS[unit]
+    return seconds if future else -seconds
+
+
+def evaluate_renewal_deadline(expires_line: str) -> dict:
+    """
+    页面没有 Renew 按钮时，对比 Renewal 的到期时间与当前 UTC 时间，判断是否未到续期时间。
+
+    返回的 deadline_check 会写入结果 JSON，方便核对；其中：
+      - expires_at_utc：按字面把 Renewal 的日期当作 UTC 得到的时间
+      - now_utc：当前 UTC 时间
+      - remaining_seconds：括号内相对时间换算的秒数（正数表示还有剩余）
+    """
+    parsed = parse_expiry_line(expires_line)
+    now_utc = datetime.now(timezone.utc)
+    info = {
+        "now_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "expires_absolute": parsed["absolute"],
+        "expires_relative": parsed["relative"],
+        "expires_at_utc": "",
+        "remaining_seconds": None,
+        "not_due": True,
+        "reason": "",
+    }
+
+    abs_dt = parsed.get("dt")
+    abs_not_due = None
+    if abs_dt is not None:
+        abs_utc = abs_dt.replace(tzinfo=timezone.utc)
+        info["expires_at_utc"] = abs_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+        abs_not_due = abs_utc > now_utc
+
+    rel_seconds = parse_relative_seconds(parsed.get("relative") or "")
+    if rel_seconds is not None:
+        info["remaining_seconds"] = rel_seconds
+
+    if abs_not_due is True:
+        info["not_due"] = True
+        info["reason"] = (
+            f"当前 UTC（{info['now_utc']}）早于到期时间（{info['expires_at_utc']}），未到续期时间"
+        )
+    elif abs_not_due is False:
+        # Renewal 的绝对时间可能是站点本地时区（如 IST），字面按 UTC 比较可能提前“过期”；
+        # 若括号内的相对时间仍明确显示在未来，则判为未到续期时间。
+        if rel_seconds is not None and rel_seconds > 0:
+            info["not_due"] = True
+            info["reason"] = (
+                f"按 UTC 比较显示已过（{info['expires_at_utc']} < {info['now_utc']}），"
+                "但 Renewal 相对时间仍为未来（站点时区可能非 UTC），判定未到续期时间"
+            )
+        else:
+            info["not_due"] = False
+            info["reason"] = (
+                f"当前 UTC（{info['now_utc']}）已到达/超过到期时间（{info['expires_at_utc']}）"
+            )
+    elif rel_seconds is not None:
+        info["not_due"] = rel_seconds > 0
+        info["reason"] = "按 Renewal 相对时间判定" + ("未到续期时间" if info["not_due"] else "已到期")
+    else:
+        # 两者都解析不了：页面没有 Renew 按钮，保守按未到续期时间处理
+        info["not_due"] = True
+        info["reason"] = "无法解析到期时间，且页面无 Renew 按钮，按未到续期时间处理"
+
+    return info
+
+
 def extract_renewal_data(page) -> dict:
     try:
         data = page.evaluate(EXTRACT_RENEWAL_JS) or {}
@@ -1153,9 +1250,11 @@ def make_result_base(service_name: str, url: str = "") -> dict:
         "expires_before": "",
         "expires_after": "",
         "success": False,
+        "action": "error",
         "status": "未完成",
         "reason": "",
         "notice": "",
+        "deadline_check": {},
         "checked_at": get_beijing_time_str(),
     }
 
@@ -1169,6 +1268,8 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
     if not data or not data.get("found"):
         result["reason"] = "详情页未找到 Renewal / Expires on 信息"
         result["url"] = page.url
+        result["action"] = "error"
+        result["status"] = "读取失败"
         print(f"  ⚠️ {result['reason']}")
         return result
 
@@ -1187,6 +1288,8 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
 
     if not before_expires:
         result["reason"] = "未从 Renewal 区域解析到 Expires on 到期时间"
+        result["action"] = "error"
+        result["status"] = "读取失败"
         print(f"  ⚠️ {result['reason']}")
         return result
 
@@ -1206,9 +1309,20 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
                 }
             )
         else:
-            result["reason"] = "未找到 Renew 按钮"
+            # 页面没有 Renew 按钮：对比 Renewal 信息与当前 UTC 时间，判断是否未到续期时间
+            check = evaluate_renewal_deadline(before_expires)
+            result["deadline_check"] = check
+            if check.get("not_due"):
+                result["action"] = "not_due"
+                result["status"] = "未到续期时间"
+                result["reason"] = ""
+                print(f"  ⏳ 未到续期时间（{check.get('reason')}）")
+            else:
+                result["action"] = "due_no_button"
+                result["status"] = "已到续期时间但无 Renew 按钮"
+                result["reason"] = "已到续期时间，但页面没有 Renew 按钮，请手动处理"
+                print(f"  ⚠️ {result['reason']}")
             shot(page, f"{tag}_renew_button_missing")
-            print(f"  ⚠️ {result['reason']}")
             return result
 
     # ⚠️ 免费续期表单里有独立的 Turnstile：点击 Renew 前必须先通过它，
@@ -1236,6 +1350,8 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
         print(f"🛡️ 检测到续期表单验证区域: {renew_scope}，先通过 Turnstile...")
         if not ensure_turnstile_passed(page, timeout=60, scope=renew_scope):
             result["reason"] = "续期表单的 Turnstile 验证未通过"
+            result["action"] = "failed"
+            result["status"] = "续期失败"
             print(f"  ⚠️ {result['reason']}")
             shot(page, f"{tag}_renew_captcha_failed")
             return result
@@ -1253,6 +1369,8 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
     renew_btn = page.locator('[data-obs-renew-btn="1"]').first
     if not visual_click_locator(page, renew_btn):
         result["reason"] = "点击 Renew 按钮失败"
+        result["action"] = "failed"
+        result["status"] = "续期失败"
         print(f"  ⚠️ {result['reason']}")
         return result
 
@@ -1326,7 +1444,8 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
         if not result.get("reason"):
             result["reason"] = "续期后未获取到到期时间"
 
-    result["status"] = "续期成功" if result["success"] else "续期未成功"
+    result["status"] = "续期成功" if result["success"] else "续期失败"
+    result["action"] = "renewed" if result["success"] else "failed"
     if result["success"]:
         result["reason"] = result.get("reason") or "到期时间已延后，续期成功"
 
@@ -1353,42 +1472,65 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
 
 # ==================== 消息美化 ====================
 def format_wechat_message(results: list, beijing_time_str: str) -> str:
-    """把结果格式化为中文美化文本 + JSON txt 数据。"""
-    lines = [
-        "━━━━━━━━━━━━━━━━━━━━",
-        "🤖 OBSDNHOST 自动续期通知",
-        f"⏰ 执行时间（北京时间）：{beijing_time_str}",
-        "━━━━━━━━━━━━━━━━━━━━",
-    ]
+    """
+    按结果类型生成精简的企业微信消息：
 
-    for i, r in enumerate(results, 1):
-        ok = bool(r.get("success"))
-        lines.append(f"【服务 {i}】{r.get('service_name') or '未命名服务'}")
-        lines.append(f"📊 续期结果：{'✅ 续期成功' if ok else '❌ 续期未成功'}")
-        card_text = " ".join((r.get("service_card_text") or "").split())
-        if card_text:
-            lines.append(f"🗂️ 服务信息（Active Services）：{card_text[:400]}")
+    - 未到续期时间（没有 Renew 按钮）：第一行「未到续期时间」，后面紧跟 Renewal 信息；
+    - 续期成功：第一行「续期成功」，后面紧跟点击 Renew 后的最新 Renewal 信息，并附 JSON txt；
+    - 续期失败/异常：只给简短原因与当前 Renewal 信息，不再堆叠无意义的“未获取到”字段。
+    """
+    lines = []
+    renewed_any = False
 
-        before = (r.get("renewal_before") or "未获取到").strip()
-        after = (r.get("renewal_after") or "未获取到").strip()
-        lines.append("🔄 续期前 Renewal 信息：")
-        for x in before.splitlines():
-            lines.append(f"   {x}")
-        lines.append("🔄 续期后 Renewal 信息：")
-        for x in after.splitlines():
-            lines.append(f"   {x}")
+    for i, r in enumerate(results):
+        action = r.get("action") or ("renewed" if r.get("success") else "error")
+        service = r.get("service_name") or "未命名服务"
 
-        if r.get("reason"):
-            lines.append(f"ℹ️ 说明：{r['reason']}")
-        if r.get("notice"):
-            lines.append(f"⚠️ 页面提示：{r['notice']}")
-        if r.get("url"):
-            lines.append(f"🔗 页面：{r['url']}")
-        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        if action == "not_due":
+            lines.append("未到续期时间")
+            lines.append(f"🖥️ 服务：{service}")
+            lines.extend((r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
 
-    lines.append("📦 JSON 数据（txt 格式）：")
-    payload = {"checked_at_beijing": beijing_time_str, "services": results}
-    lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif action == "due_no_button":
+            lines.append("已到续期时间，但页面没有 Renew 按钮，请手动处理")
+            lines.append(f"🖥️ 服务：{service}")
+            lines.extend((r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
+
+        elif action == "renewed":
+            renewed_any = True
+            lines.append("续期成功")
+            lines.append(f"🖥️ 服务：{service}")
+            lines.extend((r.get("renewal_after") or r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
+
+        elif action == "failed":
+            lines.append("续期失败")
+            lines.append(f"🖥️ 服务：{service}")
+            if r.get("reason"):
+                lines.append(f"原因：{r['reason']}")
+            latest = (r.get("renewal_after") or r.get("renewal_before") or "").strip()
+            if latest:
+                lines.extend(latest.splitlines())
+            if r.get("notice"):
+                lines.append(f"页面提示：{r['notice']}")
+
+        else:
+            lines.append("执行异常")
+            if service:
+                lines.append(f"🖥️ 服务：{service}")
+            if r.get("reason"):
+                lines.append(f"原因：{r['reason']}")
+            if r.get("url"):
+                lines.append(f"页面：{r['url']}")
+
+        if i != len(results) - 1:
+            lines.append("")
+
+    if renewed_any:
+        payload = {"checked_at_beijing": beijing_time_str, "services": results}
+        lines.append("")
+        lines.append("JSON 数据（txt 格式）：")
+        lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
+
     return "\n".join(lines)
 
 

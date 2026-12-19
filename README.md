@@ -6,7 +6,7 @@
 
 1. 打开 <https://obsdnhost.com/login>，填写邮箱、密码，处理登录页的 Cloudflare Turnstile，完成登录。
 2. 登录后进入 Dashboard，定位 **Active Services** 区域，读取服务卡片信息，并点击 **Manage** 按钮进入服务器详情页。
-3. 在详情页读取 Renewal 区域：
+3. 在详情页读取 Renewal 区域，例如：
 
    ```text
    Renewal
@@ -15,12 +15,19 @@
    Renew
    ```
 
-4. 记录点击 Renew 前的到期时间。**服务详情页的免费续期表单（`#free-renewal`）还有一个独立的 Turnstile**，脚本会先完成该验证，再点击 **Renew**（如出现确认框会自动确认），等待页面更新并重新读取到期时间。
-5. 对比点击前后的 `Expires on ...` 绝对时间（忽略 `(22 hours from now)` 这类相对时间变化）：
+4. **没有 Renew 按钮时**（续期时间未到）：对比 Renewal 信息中的到期时间与当前 UTC 时间，判断是否需要续期；未到续期时间则推送精简消息：
 
-   - 新到期时间晚于旧到期时间 → **续期成功**；
-   - 到期时间没有变化或未获取到 → **续期未成功**，也会推送告警说明。
-6. 将结果格式化为中文美化文本 + JSON txt 数据，发送到企业微信机器人，并保存到 `screenshots/renewal_result.json` / `screenshots/renewal_result.txt`。
+   ```text
+   未到续期时间
+   🖥️ 服务：My Discord Bot
+   Renewal
+   Expires on Dec 26, 2026 16:17 (6 days from now)
+   ```
+
+   如果对比结果显示已经到期但页面仍没有 Renew 按钮，则推送“已到续期时间，但页面没有 Renew 按钮，请手动处理”+ Renewal 信息。
+
+5. **有 Renew 按钮时**：服务详情页的免费续期表单（`#free-renewal`）有一个独立的 Turnstile，脚本先完成验证，再点击 **Renew**（如出现确认框会自动确认），等待页面更新并重新读取到期时间；对比点击前后的绝对时间判断是否成功，成功后推送点击 Renew 后的最新 Renewal 信息（附 JSON txt）。
+6. 结果同时保存到 `screenshots/renewal_result.json` / `screenshots/renewal_result.txt`。
 
 > 页面上如果存在多个 Active Services，脚本会依次处理（默认最多 `MAX_SERVICES=10` 个），并在一条推送中汇总所有服务的结果。
 
@@ -151,28 +158,30 @@ python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
 
 ## 📦 推送消息示例
 
+### 未到续期时间（没有 Renew 按钮）
+
 ```text
-━━━━━━━━━━━━━━━━━━━━
-🤖 OBSDNHOST 自动续期通知
-⏰ 执行时间（北京时间）：2026-12-18 20:30:00
-━━━━━━━━━━━━━━━━━━━━
-【服务 1】My Discord Bot
-📊 续期结果：✅ 续期成功
-🔄 续期前 Renewal 信息：
-   Renewal
-   Expires on Dec 19, 2026 16:17 (22 hours from now)
-🔄 续期后 Renewal 信息：
-   Renewal
-   Expires on Dec 26, 2026 16:17 (7 days from now)
-ℹ️ 说明：到期时间已延后，续期成功
-🔗 页面：https://obsdnhost.com/services/123
-━━━━━━━━━━━━━━━━━━━━
-📦 JSON 数据（txt 格式）：
+未到续期时间
+🖥️ 服务：My Discord Bot
+Renewal
+Expires on Dec 26, 2026 16:17 (6 days from now)
+```
+
+### 续期成功（有 Renew 按钮并点击成功）
+
+```text
+续期成功
+🖥️ 服务：My Discord Bot
+Renewal
+Expires on Dec 26, 2026 16:17 (7 days from now)
+
+JSON 数据（txt 格式）：
 {
   "checked_at_beijing": "2026-12-18 20:30:00",
   "services": [
     {
       "service_name": "My Discord Bot",
+      "action": "renewed",
       "expires_before": "Expires on Dec 19, 2026 16:17 (22 hours from now)",
       "expires_after": "Expires on Dec 26, 2026 16:17 (7 days from now)",
       "success": true,
