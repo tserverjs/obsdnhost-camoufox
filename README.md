@@ -39,7 +39,8 @@
 
 > 关键点：
 > - 登录页的 Turnstile iframe 在 Shadow DOM 中，CSS 选择器定位不到，脚本通过 `page.frames` + 隐藏 input token 处理；
-> - 服务详情页的免费续期表单（`#free-renewal`）还有**第二个 Turnstile**，点击 Renew 前必须通过，否则会提示 `The CAPTCHA is required.`。
+> - 服务详情页的免费续期表单（`#free-renewal`）还有**第二个 Turnstile**，点击 Renew 前必须通过，否则会提示 `The CAPTCHA is required.`；
+> - 站点偶尔不会执行 `#free-renewal` 里的初始化脚本（表现为 `#cf-turnstile-free-renewal` 为空、`window.turnstile` 未定义、没有 Turnstile frame）。此时脚本会自动等待 5 秒，随后**手动加载 Turnstile API 并 render 组件**，再把 token 写回 Livewire 的 `captcha` 属性。
 
 ## 📁 目录结构
 
