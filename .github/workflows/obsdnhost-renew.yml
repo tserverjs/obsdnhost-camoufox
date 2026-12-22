@@ -13,10 +13,6 @@ on:
       - 'renew-auto.py'
       - '.github/workflows/obsdnhost-renew.yml'
 
-permissions:
-  contents: read
-  actions: write
-
 env:
   TZ: Asia/Shanghai      # 全局配置为北京时间时区
   PYTHONUNBUFFERED: '1'
@@ -29,26 +25,6 @@ jobs:
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@v4
-
-      - name: 🧹 清理旧 debug 工作流运行记录（一次性）
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          WF_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" --paginate --jq '.workflows[] | select(.name == "debug-card" or .name == "debug-ts2" or .name == "debug-turnstile") | .id')
-          echo "待清理的 debug workflow id:"
-          echo "${WF_IDS:-（无）}"
-          failed=0
-          for wfid in ${WF_IDS}; do
-            RUN_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wfid}/runs?per_page=100" --paginate --jq '.workflow_runs[].id' || true)
-            for rid in ${RUN_IDS}; do
-              echo "删除 workflow run: ${rid}"
-              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}" || failed=1
-            done
-          done
-          echo "清理完成，failed=${failed}"
-          exit ${failed}
 
       - name: 🐍 Set up Python
         uses: actions/setup-python@v5
