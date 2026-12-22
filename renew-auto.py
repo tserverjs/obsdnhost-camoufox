@@ -69,6 +69,9 @@ RENEW_WAIT_SECONDS = int(os.getenv("RENEW_WAIT_SECONDS", "45") or "45")
 # 看门狗硬超时（秒）
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
 
+# Turnstile sitekey（登录页 / 免费续期表单共用；如站点更换可用环境变量覆盖）
+TURNSTILE_SITEKEY = os.getenv("TURNSTILE_SITEKEY", "0x4AAAAAAEoYhypVufg_XlMO")
+
 # 运行过程中捕获到的浏览器原生弹窗文案（如 confirm/alert），用于诊断与通知
 DIALOG_MESSAGES = []
 
@@ -592,6 +595,137 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
 
     print(f"  ⚠️ Turnstile 验证超时或未生成 Token（{label}）")
     return False
+
+# 手动渲染续期表单 Turnstile 的兜底脚本：
+# 站点偶尔不执行 #free-renewal 组件里的初始化脚本（window.turnstile 不存在、div 为空），
+# 这里由脚本自己加载 api.js 并调用 turnstile.render，callback 中把 token 写回 Livewire 的 captcha 属性。
+RENDER_RENEWAL_TURNSTILE_JS = r"""
+(function(){
+  const SITEKEY = '__SITEKEY__';
+  function findCompId() {
+    const form = document.getElementById('free-renewal');
+    const comp = form ? form.closest('[wire\\:id]') : null;
+    return comp ? comp.getAttribute('wire:id') : '';
+  }
+  function buildWidget() {
+    try {
+      if (typeof window.turnstile === 'undefined') return false;
+      const el = document.getElementById('cf-turnstile-free-renewal');
+      if (!el) return false;
+      if (el.querySelector('iframe')) return true;
+      if (window.__obsRenewWidgetId !== undefined && window.__obsRenewWidgetId !== null) return true;
+      const compId = findCompId();
+      window.__obsRenewWidgetId = window.turnstile.render(el, {
+        sitekey: SITEKEY,
+        size: 'flexible',
+        callback: function(token) {
+          try {
+            window.__obsRenewToken = token;
+            const cid = compId || findCompId();
+            if (cid && window.Livewire && typeof window.Livewire.find === 'function') {
+              window.Livewire.find(cid).set('captcha', token, false);
+            }
+          } catch(e) { window.__obsRenewCaptchaError = String(e); }
+        },
+        'expired-callback': function() {
+          try {
+            window.__obsRenewToken = '';
+            const cid = compId || findCompId();
+            if (cid && window.Livewire && typeof window.Livewire.find === 'function') {
+              window.Livewire.find(cid).set('captcha', '', false);
+            }
+          } catch(e) {}
+        },
+        'error-callback': function(e) { window.__obsRenewCaptchaError = String(e); }
+      });
+      return true;
+    } catch(e) { window.__obsRenewCaptchaError = String(e); return false; }
+  }
+  function ensureApi() {
+    if (typeof window.turnstile !== 'undefined') {
+      if (!buildWidget()) {
+        let n = 0;
+        const t = setInterval(function() {
+          n += 1;
+          if (buildWidget() || n > 40) clearInterval(t);
+        }, 250);
+      }
+      return;
+    }
+    const existing = document.getElementById('obs-turnstile-api') || document.getElementById('lumen-turnstile-api');
+    if (!existing) {
+      const script = document.createElement('script');
+      script.id = 'obs-turnstile-api';
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      script.onerror = function() { window.__obsRenewCaptchaError = 'api-load-error'; };
+      document.head.appendChild(script);
+    }
+    let tries = 0;
+    const timer = setInterval(function() {
+      tries += 1;
+      if (typeof window.turnstile !== 'undefined') {
+        clearInterval(timer);
+        if (!buildWidget()) {
+          let n = 0;
+          const t = setInterval(function() {
+            n += 1;
+            if (buildWidget() || n > 40) clearInterval(t);
+          }, 250);
+        }
+      } else if (tries > 120) {
+        clearInterval(timer);
+        window.__obsRenewCaptchaError = 'api-load-timeout';
+      }
+    }, 250);
+  }
+  ensureApi();
+})();
+"""
+
+
+def _turnstile_frames_for_scope(page, scope: str = "") -> list:
+    """按 scope 内 widget id 匹配 Turnstile frame（iframe 可能在 Shadow DOM 中）。"""
+    widget_ids = turnstile_widget_ids(page, scope)
+    frames = []
+    try:
+        for f in page.frames:
+            url = getattr(f, "url", "") or ""
+            name = getattr(f, "name", "") or ""
+            if "challenges.cloudflare.com" not in url:
+                continue
+            if widget_ids:
+                if any(w and (w == name or w in name or w in url) for w in widget_ids):
+                    frames.append(f)
+            elif "turnstile" in url or "cf-chl" in url or name.startswith("cf-chl"):
+                frames.append(f)
+    except Exception:
+        pass
+    return frames
+
+
+def wait_for_turnstile_widget(page, scope: str, timeout: float = 5.0) -> bool:
+    """等待 site 自己把 Turnstile 控件渲染出来（input 或 frame 出现即算初始化）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _turnstile_inputs(page, scope) or _turnstile_frames_for_scope(page, scope):
+            return True
+        time.sleep(0.3)
+    return bool(_turnstile_inputs(page, scope) or _turnstile_frames_for_scope(page, scope))
+
+
+def render_renewal_turnstile_fallback(page) -> bool:
+    """站点没有自己渲染 #free-renewal 的 Turnstile 时，手动加载 API 并 render。"""
+    try:
+        page.add_script_tag(
+            content=RENDER_RENEWAL_TURNSTILE_JS.replace("__SITEKEY__", TURNSTILE_SITEKEY)
+        )
+        print("  🔧 已注入续期表单 Turnstile 初始化脚本")
+        return True
+    except Exception as e:
+        print(f"  ⚠️ 注入续期表单 Turnstile 初始化脚本失败: {e}")
+        return False
+
 
 # ==================== 登录页结构探测 JS ====================
 # 在 Active Services 区块内给所有 Manage 按钮打上 data-obs-manage-idx 标记，
@@ -1397,6 +1531,19 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
 
     if renew_scope:
         print(f"🛡️ 检测到续期表单验证区域: {renew_scope}，先通过 Turnstile...")
+        # 站点偶尔不会执行 #free-renewal 组件里的初始化脚本（window.turnstile 未加载、
+        # #cf-turnstile-free-renewal 为空、inputs=0 / frames=0）。等待几秒仍未初始化时，
+        # 由脚本手动加载 Turnstile API 并 render，callback 会把 token 写回 Livewire captcha。
+        try:
+            if not wait_for_turnstile_widget(page, renew_scope, timeout=5):
+                print(
+                    "  ⚠️ 页面未自动渲染续期 Turnstile，"
+                    "将手动加载 API 并初始化组件..."
+                )
+                render_renewal_turnstile_fallback(page)
+                time.sleep(2.0)
+        except Exception as e:
+            print(f"  ⚠️ 检测/初始化续期 Turnstile 失败: {e}")
         if not ensure_turnstile_passed(page, timeout=60, scope=renew_scope):
             result["reason"] = "续期表单的 Turnstile 验证未通过"
             result["action"] = "failed"
