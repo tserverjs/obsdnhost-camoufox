@@ -671,21 +671,46 @@ MARK_MANAGE_JS = r"""
   buttons.slice(0, 20).forEach((btn, idx) => {
     btn.setAttribute('data-obs-manage-idx', String(idx));
 
-    // 从按钮向上爬，找到包含服务信息的卡片（遇到包含多个 Manage 的祖先就停）
-    let card = btn;
-    let best = btn.parentElement || btn;
-    for (let depth = 0; depth < 8; depth++) {
-      const p = card.parentElement;
-      if (!p || p === document.body) break;
-      let pCount = 0;
-      p.querySelectorAll('a, button, [role="button"]').forEach(el => {
-        if (vis(el) && /^(manage|manage service|manage server|管理|管理服务|管理服务器)$/i.test(T(el))) pCount++;
-      });
-      if (pCount > 1) break;
-      const pt = T(p);
-      if (pt.length > 500) break;
-      if (pt.length >= T(btn).length) best = p;
-      card = p;
+    // 找到服务卡片容器：
+    // 1) 首选最近的 <article> 或带 border + rounded / card 类的祖先（本站实际是 <article>）；
+    // 2) 找不到时再逐级向上，但遇到多个 Manage 或其它 Dashboard 分区标题（Unpaid Invoices 等）就停。
+    let best = null;
+    let n = btn.parentElement;
+    for (let depth = 0; depth < 8 && n && n !== document.body; depth++) {
+      const tag = n.tagName;
+      const cls = String(n.className || '');
+      const isCardLike = tag === 'ARTICLE' || /\bcard\b/i.test(cls) || (/rounded/.test(cls) && /border/.test(cls));
+      if (isCardLike && T(n).length > T(btn).length + 5) { best = n; break; }
+      n = n.parentElement;
+    }
+
+    if (!best) {
+      let card = btn;
+      best = btn.parentElement || btn;
+      for (let depth = 0; depth < 8; depth++) {
+        const p = card.parentElement;
+        if (!p || p === document.body) break;
+        let pCount = 0;
+        p.querySelectorAll('a, button, [role="button"]').forEach(el => {
+          if (vis(el) && /^(manage|manage service|manage server|管理|管理服务|管理服务器)$/i.test(T(el))) pCount++;
+        });
+        if (pCount > 1) break;
+        let badHeading = false;
+        p.querySelectorAll('h1,h2,h3,h4,h5,h6').forEach(h => {
+          if (/^(active services|unpaid invoices|open tickets|announcements|活跃服务|活动服务)$/i.test(T(h))) badHeading = true;
+        });
+        if (badHeading) break;
+        const pt = T(p);
+        if (pt.length > 500) break;
+        if (pt.length >= T(btn).length) best = p;
+        card = p;
+      }
+    }
+
+    let cardTitle = '';
+    if (best) {
+      const h = best.querySelector('h1,h2,h3,h4,h5,h6');
+      if (h) cardTitle = T(h);
     }
 
     let href = btn.getAttribute('href') || '';
@@ -703,6 +728,7 @@ MARK_MANAGE_JS = r"""
       idx: idx,
       button_text: T(btn),
       href: href,
+      card_title: cardTitle,
       card_text: T(best),
       card_lines: rawLines.slice(0, 15)
     });
@@ -993,7 +1019,10 @@ def load_dashboard(page) -> dict:
 
 
 def derive_service_name(item: dict) -> str:
-    """从服务卡片文本中提取一个适合展示的服务名称。"""
+    """从服务卡片中提取服务/服务器名称（优先 <article> 内的标题）。"""
+    title = " ".join(str(item.get("card_title") or "").split())
+    if title:
+        return title[:100]
     lines = [str(x).strip() for x in (item.get("card_lines") or []) if str(x).strip()]
     skip = re.compile(
         r"^(manage|manage service|manage server|管理|管理服务|管理服务器|renew|renewal|active|active services|dashboard|home)$",
@@ -1009,6 +1038,25 @@ def derive_service_name(item: dict) -> str:
             return line
     text = " ".join(str(item.get("card_text") or "").split())
     return text[:80] if text else "未命名服务"
+
+
+def derive_service_card_info(item: dict) -> str:
+    """提取服务卡片上的服务器信息（去掉标题/Manage 按钮，保留 ID、价格、Next Due 等）。"""
+    title = " ".join(str(item.get("card_title") or "").split())
+    text = " ".join(str(item.get("card_text") or "").split())
+    if title and text.startswith(title):
+        text = text[len(title):].strip()
+    text = re.sub(r"\s*Manage\s*$", "", text, flags=re.I).strip()
+    if not text:
+        lines = [str(x).strip() for x in (item.get("card_lines") or []) if str(x).strip()]
+        lines = [
+            l for l in lines
+            if l != title and not re.fullmatch(r"manage|管理|管理服务", l, re.I)
+        ]
+        text = " | ".join(lines)
+    # 在常见字段前加分隔符，避免连成一坨
+    text = re.sub(r"\s+(Price|Next Due|Status|Product|Plan|Location)\b", r" | \1", text)
+    return text.strip(" |")[:300]
 
 
 # ==================== Renewal 解析与比较 ====================
@@ -1244,6 +1292,7 @@ def make_result_base(service_name: str, url: str = "") -> dict:
     return {
         "service_name": service_name,
         "service_card_text": "",
+        "service_card_info": "",
         "url": url,
         "renewal_before": "",
         "renewal_after": "",
@@ -1471,6 +1520,15 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
 
 
 # ==================== 消息美化 ====================
+def append_service_header(lines: list, r: dict):
+    """在消息里附上平台与具体服务器信息。"""
+    lines.append("🌐 平台：OBSDNHOST")
+    lines.append(f"🖥️ 服务器：{r.get('service_name') or '未命名服务'}")
+    info = " ".join((r.get("service_card_info") or "").split())
+    if info:
+        lines.append(f"📋 服务信息：{info}")
+
+
 def format_wechat_message(results: list, beijing_time_str: str) -> str:
     """
     按结果类型生成精简的企业微信消息：
@@ -1488,23 +1546,23 @@ def format_wechat_message(results: list, beijing_time_str: str) -> str:
 
         if action == "not_due":
             lines.append("未到续期时间")
-            lines.append(f"🖥️ 服务：{service}")
+            append_service_header(lines, r)
             lines.extend((r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
 
         elif action == "due_no_button":
             lines.append("已到续期时间，但页面没有 Renew 按钮，请手动处理")
-            lines.append(f"🖥️ 服务：{service}")
+            append_service_header(lines, r)
             lines.extend((r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
 
         elif action == "renewed":
             renewed_any = True
             lines.append("续期成功")
-            lines.append(f"🖥️ 服务：{service}")
+            append_service_header(lines, r)
             lines.extend((r.get("renewal_after") or r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
 
         elif action == "failed":
             lines.append("续期失败")
-            lines.append(f"🖥️ 服务：{service}")
+            append_service_header(lines, r)
             if r.get("reason"):
                 lines.append(f"原因：{r['reason']}")
             latest = (r.get("renewal_after") or r.get("renewal_before") or "").strip()
@@ -1698,6 +1756,7 @@ def main():
                     if not clicked:
                         r = make_result_base(service_name, page.url)
                         r["service_card_text"] = pick.get("card_text") or ""
+                        r["service_card_info"] = derive_service_card_info(pick)
                         r["reason"] = f"点击 Manage 按钮失败（idx={pick.get('idx')}）"
                         results.append(r)
                         cursor = pick_pos + 1
@@ -1715,6 +1774,7 @@ def main():
 
                     res = process_service_detail(page, service_name, f"{round_idx + 1:02d}")
                     res["service_card_text"] = pick.get("card_text") or ""
+                    res["service_card_info"] = derive_service_card_info(pick)
                     results.append(res)
 
                     detail_url = normalize_url(page.url)

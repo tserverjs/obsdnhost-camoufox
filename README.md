@@ -19,7 +19,9 @@
 
    ```text
    未到续期时间
-   🖥️ 服务：My Discord Bot
+   🌐 平台：OBSDNHOST
+   🖥️ 服务器：Pico-Free-Tier #224
+   📋 服务信息：#224 • N/A | Price ₹0.00 | Next Due Never
    Renewal
    Expires on Dec 26, 2026 16:17 (6 days from now)
    ```
@@ -162,7 +164,9 @@ python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
 
 ```text
 未到续期时间
-🖥️ 服务：My Discord Bot
+🌐 平台：OBSDNHOST
+🖥️ 服务器：Pico-Free-Tier #224
+📋 服务信息：#224 • N/A | Price ₹0.00 | Next Due Never
 Renewal
 Expires on Dec 26, 2026 16:17 (6 days from now)
 ```
@@ -171,7 +175,9 @@ Expires on Dec 26, 2026 16:17 (6 days from now)
 
 ```text
 续期成功
-🖥️ 服务：My Discord Bot
+🌐 平台：OBSDNHOST
+🖥️ 服务器：Pico-Free-Tier #224
+📋 服务信息：#224 • N/A | Price ₹0.00 | Next Due Never
 Renewal
 Expires on Dec 26, 2026 16:17 (7 days from now)
 
@@ -180,7 +186,7 @@ JSON 数据（txt 格式）：
   "checked_at_beijing": "2026-12-18 20:30:00",
   "services": [
     {
-      "service_name": "My Discord Bot",
+      "service_name": "Pico-Free-Tier #224",
       "action": "renewed",
       "expires_before": "Expires on Dec 19, 2026 16:17 (22 hours from now)",
       "expires_after": "Expires on Dec 26, 2026 16:17 (7 days from now)",
