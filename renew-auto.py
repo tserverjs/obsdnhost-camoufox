@@ -71,7 +71,7 @@ RENEW_WAIT_SECONDS = int(os.getenv("RENEW_WAIT_SECONDS", "45") or "45")
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
 
 # 点击 Start 后等待服务器变为 Online 的最长时间（秒）
-SERVER_START_WAIT_SECONDS = int(os.getenv("SERVER_START_WAIT_SECONDS", "180") or "180")
+SERVER_START_WAIT_SECONDS = int(os.getenv("SERVER_START_WAIT_SECONDS", "240") or "240")
 
 # Turnstile sitekey：优先用环境变量覆盖，其次从当前页面动态提取，最后用兜底值。
 # 站点会更换 sitekey（2026-12-27 实测从旧 key 换成了 0x4AAAAAAHAGocu-WqtMToBD）。
@@ -1311,8 +1311,10 @@ def ensure_server_online(page, result: dict) -> None:
             return
 
         # 轮询等待 Online（Offline 点击 Start 后，或原本已处于 Starting）
+        # 页面上的状态标签有时不会自动从 Starting 刷新为 Online，因此每 20 秒重载一次详情页。
         deadline = time.time() + SERVER_START_WAIT_SECONDS
         last_status = status_before
+        next_reload = time.time() + 20
         while time.time() < deadline:
             page.wait_for_timeout(2000)
             st = get_server_status(page)
@@ -1326,6 +1328,14 @@ def ensure_server_online(page, result: dict) -> None:
                 result["server_start_online"] = True
                 print("  ✅ 服务器已 Online")
                 return
+            if time.time() >= next_reload:
+                try:
+                    print("  🔄 刷新详情页以更新服务器状态...")
+                    page.reload(wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(1500)
+                except Exception as e:
+                    print(f"  ⚠️ 刷新详情页失败: {e}")
+                next_reload = time.time() + 20
 
         result["server_status_after"] = last_status
         result["server_status"] = last_status
