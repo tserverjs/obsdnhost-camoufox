@@ -29,7 +29,8 @@
    如果对比结果显示已经到期但页面仍没有 Renew 按钮，则推送“已到续期时间，但页面没有 Renew 按钮，请手动处理”+ Renewal 信息。
 
 5. **有 Renew 按钮时**：服务详情页的免费续期表单（`#free-renewal`）有一个独立的 Turnstile，脚本先完成验证，再点击 **Renew**（如出现确认框会自动确认），等待页面更新并重新读取到期时间；对比点击前后的绝对时间判断是否成功，成功后推送点击 Renew 后的最新 Renewal 信息（附 JSON txt）。
-6. 结果同时保存到 `screenshots/renewal_result.json` / `screenshots/renewal_result.txt`。
+6. **服务器状态检查**：处理完续期后读取详情页的服务器状态标签（`[data-status-label]`）。如果状态是 `Offline`，自动点击 `[data-power-signal="start"]` 的 **Start** 按钮，并轮询等待状态变为 `Online`（最多 `SERVER_START_WAIT_SECONDS` 秒）；结果消息中会显示 `离线 → 在线` 或当前状态。未到续期时间但服务器离线时同样会执行 Start。
+7. 企业微信通知使用 `msgtype: text` 纯文本（txt 文本）格式，中文美化后发送，并保存到 `screenshots/renewal_result.json` / `screenshots/renewal_result.txt`。
 
 > 页面上如果存在多个 Active Services，脚本会依次处理（默认最多 `MAX_SERVICES=10` 个），并在一条推送中汇总所有服务的结果。
 
@@ -78,6 +79,7 @@
 | `WATCHDOG_SECONDS` | 否 | `900` | 看门狗硬超时（秒），超时后强制退出并推送告警 |
 | `MAX_SERVICES` | 否 | `10` | 最多处理的 Active Services 数量 |
 | `RENEW_WAIT_SECONDS` | 否 | `45` | 点击 Renew 后等待到期时间变化的最长秒数 |
+| `SERVER_START_WAIT_SECONDS` | 否 | `180` | 点击 Start 后等待服务器变为 Online 的最长秒数 |
 
 ### GitHub Actions 工作流额外使用
 
@@ -169,6 +171,7 @@ python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
 🌐 平台：OBSDNHOST
 🖥️ 服务器：Pico-Free-Tier #224
 📋 服务信息：#224 • N/A | Price ₹0.00 | Next Due Never
+⚡ 服务器状态：在线
 Renewal
 Expires on Dec 26, 2026 16:17 (6 days from now)
 ```
@@ -180,6 +183,7 @@ Expires on Dec 26, 2026 16:17 (6 days from now)
 🌐 平台：OBSDNHOST
 🖥️ 服务器：Pico-Free-Tier #224
 📋 服务信息：#224 • N/A | Price ₹0.00 | Next Due Never
+⚡ 服务器状态：离线 → 在线
 Renewal
 Expires on Dec 26, 2026 16:17 (7 days from now)
 
