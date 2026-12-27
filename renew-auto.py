@@ -19,6 +19,7 @@ OBSDNHOST 自动登录与服务器续期监控脚本（Camoufox 版）
 """
 
 import glob
+import html as html_lib
 import json
 import os
 import re
@@ -69,8 +70,10 @@ RENEW_WAIT_SECONDS = int(os.getenv("RENEW_WAIT_SECONDS", "45") or "45")
 # 看门狗硬超时（秒）
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
 
-# Turnstile sitekey（登录页 / 免费续期表单共用；如站点更换可用环境变量覆盖）
-TURNSTILE_SITEKEY = os.getenv("TURNSTILE_SITEKEY", "0x4AAAAAAEoYhypVufg_XlMO")
+# Turnstile sitekey：优先用环境变量覆盖，其次从当前页面动态提取，最后用兜底值。
+# 站点会更换 sitekey（2026-12-27 实测从旧 key 换成了 0x4AAAAAAHAGocu-WqtMToBD）。
+TURNSTILE_SITEKEY = os.getenv("TURNSTILE_SITEKEY", "").strip()
+DEFAULT_TURNSTILE_SITEKEY = "0x4AAAAAAHAGocu-WqtMToBD"
 
 # 运行过程中捕获到的浏览器原生弹窗文案（如 confirm/alert），用于诊断与通知
 DIALOG_MESSAGES = []
@@ -714,11 +717,43 @@ def wait_for_turnstile_widget(page, scope: str, timeout: float = 5.0) -> bool:
     return bool(_turnstile_inputs(page, scope) or _turnstile_frames_for_scope(page, scope))
 
 
+def extract_turnstile_sitekey(page) -> str:
+    """从当前页面 HTML（含 Livewire effects 内嵌脚本）动态提取 Turnstile sitekey。"""
+    try:
+        text = html_lib.unescape(page.content())
+        # 优先找续期组件附近的 sitekey，避免同时存在多个控件时拿错
+        m = re.search(
+            r"cf-turnstile-free-renewal.{0,10000}?sitekey\s*[:=]\s*['\"](0x[0-9A-Za-z_-]{10,})['\"]",
+            text,
+            re.I | re.S,
+        )
+        if m:
+            return m.group(1)
+        m = re.search(
+            r"sitekey\s*[:=]\s*['\"](0x[0-9A-Za-z_-]{10,})['\"]",
+            text,
+            re.I,
+        )
+        if m:
+            return m.group(1)
+        m = re.search(r"sitekey\s*[:=]\s*(0x[0-9A-Za-z_-]{10,})", text, re.I)
+        if m:
+            return m.group(1)
+    except Exception as e:
+        print(f"  ⚠️ 提取 Turnstile sitekey 失败: {e}")
+    return ""
+
+
 def render_renewal_turnstile_fallback(page) -> bool:
     """站点没有自己渲染 #free-renewal 的 Turnstile 时，手动加载 API 并 render。"""
     try:
+        sitekey = TURNSTILE_SITEKEY or extract_turnstile_sitekey(page) or DEFAULT_TURNSTILE_SITEKEY
+        if not sitekey:
+            print("  ⚠️ 未能获取 Turnstile sitekey，无法手动初始化续期验证")
+            return False
+        print(f"  🔑 使用 Turnstile sitekey: {sitekey}")
         page.add_script_tag(
-            content=RENDER_RENEWAL_TURNSTILE_JS.replace("__SITEKEY__", TURNSTILE_SITEKEY)
+            content=RENDER_RENEWAL_TURNSTILE_JS.replace("__SITEKEY__", sitekey)
         )
         print("  🔧 已注入续期表单 Turnstile 初始化脚本")
         return True

@@ -41,6 +41,7 @@
 > - 登录页的 Turnstile iframe 在 Shadow DOM 中，CSS 选择器定位不到，脚本通过 `page.frames` + 隐藏 input token 处理；
 > - 服务详情页的免费续期表单（`#free-renewal`）还有**第二个 Turnstile**，点击 Renew 前必须通过，否则会提示 `The CAPTCHA is required.`；
 > - 站点偶尔不会执行 `#free-renewal` 里的初始化脚本（表现为 `#cf-turnstile-free-renewal` 为空、`window.turnstile` 未定义、没有 Turnstile frame）。此时脚本会自动等待 5 秒，随后**手动加载 Turnstile API 并 render 组件**，再把 token 写回 Livewire 的 `captcha` 属性。
+> - Turnstile sitekey 不再写死：脚本会从当前页面 HTML（含 Livewire effects 内嵌脚本）中动态提取最新 sitekey，避免站点更换 key 后出现“站点密钥无效”；也可用环境变量 `TURNSTILE_SITEKEY` 强制覆盖。
 
 ## 📁 目录结构
 
@@ -209,6 +210,7 @@ JSON 数据（txt 格式）：
   - `screenshots/*_detail_before_renew.png`：详情页 Renewal 区域；
   - `screenshots/*_final_detail.png`：续期后的页面。
 - 如果点击 Renew 后页面提示 `The CAPTCHA is required.`，说明续期表单的 Turnstile 没有通过。脚本会自动定位 `#free-renewal` 表单内的第二个 Turnstile（iframe 在 Shadow DOM 中，需通过 `page.frames` 处理），通过隐藏 input `cf-turnstile-response` 检查 token。
+- 如果日志里看到 Turnstile 显示“站点密钥无效”，说明站点更换了 sitekey。当前版本会动态从页面脚本中提取最新 sitekey（并保留 `TURNSTILE_SITEKEY` 环境变量覆盖），无需手工改代码。
 - 如果点击 Renew 后跳转到账单/结账页面，通常说明该续期需要手动支付，脚本会推送“可能需要手动支付”的说明。
 - 页面改版导致文案变化时，可调整 `renew-auto.py` 中的 `MARK_MANAGE_JS` / `EXTRACT_RENEWAL_JS` 里的按钮与字段匹配规则。
 
