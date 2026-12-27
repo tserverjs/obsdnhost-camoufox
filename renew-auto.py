@@ -70,8 +70,8 @@ RENEW_WAIT_SECONDS = int(os.getenv("RENEW_WAIT_SECONDS", "45") or "45")
 # 看门狗硬超时（秒）
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
 
-# 点击 Start 后等待服务器变为 Online 的最长时间（秒）
-SERVER_START_WAIT_SECONDS = int(os.getenv("SERVER_START_WAIT_SECONDS", "240") or "240")
+# 点击 Start 后等待状态离开 Offline（正常变为 Starting，或直接 Online）的最长秒数
+SERVER_START_WAIT_SECONDS = int(os.getenv("SERVER_START_WAIT_SECONDS", "30") or "30")
 
 # Turnstile sitekey：优先用环境变量覆盖，其次从当前页面动态提取，最后用兜底值。
 # 站点会更换 sitekey（2026-12-27 实测从旧 key 换成了 0x4AAAAAAHAGocu-WqtMToBD）。
@@ -1088,6 +1088,67 @@ EXTRACT_NOTICES_JS = r"""
 """
 
 
+# 读取详情页 “Server Overview” 的信息（名称、ID、节点、状态、资源使用、配置限制等）
+EXTRACT_SERVER_INFO_JS = r"""
+() => {
+  const T = (el) => {
+    if (!el) return '';
+    let t = '';
+    try { t = el.innerText || ''; } catch (e) { t = ''; }
+    if (!t) { try { t = el.textContent || ''; } catch (e2) { t = ''; } }
+    return (t || '').replace(/\s+/g, ' ').trim();
+  };
+  const root = document.querySelector('#pterodactyl-overview') || document;
+  const q = (sel) => root.querySelector(sel);
+  const out = {};
+  const statusEl = document.querySelector('[data-status-label]');
+  if (statusEl) out.status = T(statusEl);
+  const nameEl = root.querySelector('h2');
+  if (nameEl) out.name = T(nameEl);
+  for (const sp of Array.from(root.querySelectorAll('span'))) {
+    const t = T(sp);
+    const m = t.match(/^ID\s+([A-Za-z0-9_-]+)$/i);
+    if (m) { out.server_id = m[1]; break; }
+  }
+  const up = q('[data-uptime]');
+  if (up) out.uptime = T(up);
+  const cp = q('[data-copy-value]');
+  if (cp) out.node = cp.getAttribute('data-copy-value') || T(cp);
+  for (const h of Array.from(root.querySelectorAll('h1'))) {
+    if (/server\s+overview/i.test(T(h))) {
+      const p = h.parentElement ? h.parentElement.querySelector('p') : null;
+      if (p) out.generated = T(p).replace(/^Generated\s*/i, '');
+      break;
+    }
+  }
+  const pair = (a, b) => {
+    const x = T(q(a)), y = T(q(b));
+    if (!x && !y) return '';
+    if (x && y) return x + ' / ' + y;
+    return x || y;
+  };
+  out.cpu = pair('[data-cpu-used]', '[data-cpu-limit]');
+  out.ram = pair('[data-memory-used]', '[data-memory-limit]');
+  out.disk = pair('[data-disk-used]', '[data-disk-limit]');
+  const no = q('[data-network-out]');
+  if (no) out.network_out = T(no);
+  const ni = q('[data-network-in]');
+  if (ni) out.network_in = T(ni);
+  const limits = {};
+  ['memory','cpu','disk','allocation','database','backups'].forEach(k => {
+    const el = q('[data-limit-label="' + k + '"]');
+    if (el) limits[k] = T(el);
+  });
+  if (!limits.memory) {
+    const ml = q('[data-memory-limit]');
+    if (ml) limits.memory = T(ml);
+  }
+  out.limits = limits;
+  return out;
+}
+"""
+
+
 # ==================== 登录流程 ====================
 def login(page) -> tuple:
     """打开登录页 -> 填账号密码 -> Turnstile -> 提交登录。返回 (是否成功, 失败原因)"""
@@ -1267,8 +1328,8 @@ def get_server_status(page) -> str:
 def ensure_server_online(page, result: dict) -> None:
     """
     续期后/详情页检查服务器状态：
-    - 如果 notice/状态是 Offline，则点击 [data-power-signal="start"] 的 Start 按钮；
-    - 轮询 [data-status-label] 直到变为 Online（最多 SERVER_START_WAIT_SECONDS 秒）；
+    - 如果状态是 Offline，则点击 [data-power-signal="start"] 的 Start 按钮；
+    - 正常情况 Offline → Starting（也接受快速变为 Online），不要求必须等到 Online；
     - 把 server_status / server_status_before / server_status_after / notice 写入结果。
     """
     try:
@@ -1280,7 +1341,6 @@ def ensure_server_online(page, result: dict) -> None:
 
         result["server_status_before"] = status_before
         result["server_status"] = status_before
-        # 原页面提示保留到 page_notice，notice 统一记录服务器状态（Online/Offline/Starting）
         if notice_before and notice_before.strip().lower() != status_before.lower():
             result["page_notice"] = notice_before
         result["notice"] = status_before
@@ -1290,6 +1350,13 @@ def ensure_server_online(page, result: dict) -> None:
         if lower == "online":
             result["server_status_after"] = status_before
             result["server_start_online"] = True
+            result["server_started"] = True
+            return
+        if lower == "starting":
+            print("  ℹ️ 服务器已在 Starting 状态，无需点击 Start")
+            result["server_status_after"] = status_before
+            result["server_start_online"] = False
+            result["server_started"] = True
             return
 
         if lower == "offline":
@@ -1302,52 +1369,67 @@ def ensure_server_online(page, result: dict) -> None:
             else:
                 print("  ⚠️ 服务器 Offline，但未找到 Start 按钮")
                 result["server_start_clicked"] = False
-        elif lower == "starting":
-            print("  ⏳ 服务器处于 Starting，等待其变为 Online...")
-            result["server_start_clicked"] = False
         else:
             print(f"  ℹ️ 服务器状态为 {status_before}，不执行 Start")
             result["server_status_after"] = status_before
             return
 
-        # 轮询等待 Online（Offline 点击 Start 后，或原本已处于 Starting）
-        # 页面上的状态标签有时不会自动从 Starting 刷新为 Online，因此每 20 秒重载一次详情页。
+        # 等待状态离开 Offline：正常变为 Starting（也接受 Online）
         deadline = time.time() + SERVER_START_WAIT_SECONDS
         last_status = status_before
-        next_reload = time.time() + 20
         while time.time() < deadline:
             page.wait_for_timeout(2000)
             st = get_server_status(page)
             if st and st != last_status:
                 print(f"  ℹ️ 服务器状态变化: {last_status} → {st}")
                 last_status = st
-            if st.lower() == "online":
+            if st.lower() in ("starting", "online"):
                 result["server_status_after"] = st
                 result["server_status"] = st
                 result["notice"] = st
-                result["server_start_online"] = True
-                print("  ✅ 服务器已 Online")
+                result["server_start_online"] = st.lower() == "online"
+                result["server_started"] = True
+                print(f"  ✅ 服务器状态已变为 {st}")
                 return
-            if time.time() >= next_reload:
-                try:
-                    print("  🔄 刷新详情页以更新服务器状态...")
-                    page.reload(wait_until="domcontentloaded", timeout=30000)
-                    page.wait_for_timeout(1500)
-                except Exception as e:
-                    print(f"  ⚠️ 刷新详情页失败: {e}")
-                next_reload = time.time() + 20
 
         result["server_status_after"] = last_status
         result["server_status"] = last_status
         result["notice"] = last_status
-        result["server_start_online"] = False
+        result["server_start_online"] = last_status.lower() == "online"
+        result["server_started"] = last_status.lower() in ("starting", "online")
         print(
-            f"  ⚠️ 等待 {SERVER_START_WAIT_SECONDS}s 后服务器仍未 Online，"
-            f"当前状态: {last_status}"
+            f"  ⚠️ 等待 {SERVER_START_WAIT_SECONDS}s 后服务器状态仍为 {last_status}"
+            "（未变为 Starting/Online）"
         )
     except Exception as e:
         print(f"  ⚠️ 检查/启动服务器状态失败: {e}")
 
+
+def extract_server_info(page) -> dict:
+    """读取详情页 Server Overview 的服务器信息。"""
+    try:
+        data = page.evaluate(EXTRACT_SERVER_INFO_JS) or {}
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        print(f"  ⚠️ 读取服务器详情失败: {e}")
+        return {}
+
+
+def attach_server_info(page, result: dict) -> None:
+    """提取 Server Overview 并写入结果；同步 notice 为服务器状态标签。"""
+    info = extract_server_info(page)
+    if info:
+        result["server_info"] = info
+        st = (info.get("status") or "").strip()
+        if st:
+            result["server_status"] = st
+            result["notice"] = st
+        print(
+            "  📋 服务器详情: "
+            f"name={info.get('name') or '-'} id={info.get('server_id') or '-'} "
+            f"status={info.get('status') or '-'} node={info.get('node') or '-'} "
+            f"uptime={info.get('uptime') or '-'}"
+        )
 
 # ==================== Renewal 解析与比较 ====================
 def parse_expiry_line(line: str) -> dict:
@@ -1599,6 +1681,8 @@ def make_result_base(service_name: str, url: str = "") -> dict:
         "server_status_after": "",
         "server_start_clicked": False,
         "server_start_online": False,
+        "server_started": False,
+        "server_info": {},
         "deadline_check": {},
         "checked_at": get_beijing_time_str(),
     }
@@ -1668,8 +1752,9 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
                 result["reason"] = "已到续期时间，但页面没有 Renew 按钮，请手动处理"
                 print(f"  ⚠️ {result['reason']}")
             shot(page, f"{tag}_renew_button_missing")
-            # 即使未到续期时间，如果服务器 Offline 也自动点击 Start 并等待 Online
+            # 即使未到续期时间，如果服务器 Offline 也自动点击 Start
             ensure_server_online(page, result)
+            attach_server_info(page, result)
             return result
 
     # ⚠️ 免费续期表单里有独立的 Turnstile：点击 Renew 前必须先通过它，
@@ -1820,8 +1905,9 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
     except Exception:
         pass
 
-    # 续期成功/失败/已处理完后：检查服务器状态；Offline 则点击 Start 并等待 Online
+    # 续期成功/失败/已处理完后：检查服务器状态；Offline 则点击 Start 并等待 Starting/Online
     ensure_server_online(page, result)
+    attach_server_info(page, result)
 
     result["checked_at"] = get_beijing_time_str()
     print(f"  📊 续期结果: {result['status']}")
@@ -1835,29 +1921,69 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
 
 # ==================== 消息美化 ====================
 def append_service_header(lines: list, r: dict):
-    """在消息里附上平台与具体服务器信息。"""
+    """在消息里附上平台与服务信息。"""
     lines.append("🌐 平台：OBSDNHOST")
-    lines.append(f"🖥️ 服务器：{r.get('service_name') or '未命名服务'}")
+    lines.append(f"🏷️ 服务：{r.get('service_name') or '未命名服务'}")
     info = " ".join((r.get("service_card_info") or "").split())
     if info:
         lines.append(f"📋 服务信息：{info}")
 
 
-def append_server_status(lines: list, r: dict):
-    """附上中文服务器状态；启动过则显示 离线 → 在线。"""
+def append_server_details(lines: list, r: dict):
+    """附上中文美化的 Server Overview：服务器名称/ID/状态/运行时间/节点/资源/配置限制。"""
+    info = r.get("server_info") or {}
+    name = (info.get("name") or "").strip()
+    if name:
+        lines.append(f"🖥️ 服务器名称：{name}")
+    else:
+        lines.append(f"🖥️ 服务器：{r.get('service_name') or '未命名服务器'}")
+    if info.get("server_id"):
+        lines.append(f"🆔 服务器 ID：{info['server_id']}")
+
     before = (r.get("server_status_before") or "").strip()
-    after = (r.get("server_status_after") or r.get("server_status") or "").strip()
-    if not (before or after):
-        return
+    after = (r.get("server_status_after") or info.get("status") or r.get("server_status") or "").strip()
     if r.get("server_start_clicked"):
         b = status_zh(before or "Offline")
         a = status_zh(after or before)
-        suffix = "" if (after or "").lower() == "online" else "（等待超时，尚未上线）"
-        lines.append(f"⚡ 服务器状态：{b} → {a}{suffix}")
+        if after.lower() in ("starting", "online"):
+            lines.append(f"⚡ 服务器状态：{b} → {a}（已点击 Start）")
+        else:
+            lines.append(f"⚡ 服务器状态：{b} → {a}（已点击 Start，状态未变化）")
     elif before and after and before.lower() != after.lower():
         lines.append(f"⚡ 服务器状态：{status_zh(before)} → {status_zh(after)}")
-    else:
-        lines.append(f"⚡ 服务器状态：{status_zh(after or before)}")
+    elif after:
+        lines.append(f"⚡ 服务器状态：{status_zh(after)}（{after}）")
+
+    if info.get("uptime"):
+        lines.append(f"⏱️ 运行时间：{info['uptime']}")
+    if info.get("node"):
+        lines.append(f"📍 节点地址：{info['node']}")
+    if info.get("generated"):
+        lines.append(f"🕒 信息生成时间：{info['generated']}")
+    if info.get("cpu"):
+        lines.append(f"📊 CPU：{info['cpu']}")
+    if info.get("ram"):
+        lines.append(f"🧠 内存：{info['ram']}")
+    if info.get("disk"):
+        lines.append(f"💾 磁盘：{info['disk']}")
+    if info.get("network_out") or info.get("network_in"):
+        lines.append(
+            f"🌐 网络：Out {info.get('network_out') or '-'} / In {info.get('network_in') or '-'}"
+        )
+    limits = info.get("limits") or {}
+    limit_labels = [
+        ("memory", "内存"),
+        ("cpu", "CPU"),
+        ("disk", "磁盘"),
+        ("allocation", "Allocation"),
+        ("database", "数据库"),
+        ("backups", "备份"),
+    ]
+    present = [(k, label) for k, label in limit_labels if str(limits.get(k) or "").strip()]
+    if present:
+        lines.append("📦 配置限制：")
+        for k, label in present:
+            lines.append(f"   • {label}：{limits[k]}")
 
 
 def format_wechat_message(results: list, beijing_time_str: str) -> str:
@@ -1878,31 +2004,31 @@ def format_wechat_message(results: list, beijing_time_str: str) -> str:
         if action == "not_due":
             lines.append("未到续期时间")
             append_service_header(lines, r)
-            append_server_status(lines, r)
             lines.extend((r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
+            append_server_details(lines, r)
 
         elif action == "due_no_button":
             lines.append("已到续期时间，但页面没有 Renew 按钮，请手动处理")
             append_service_header(lines, r)
-            append_server_status(lines, r)
             lines.extend((r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
+            append_server_details(lines, r)
 
         elif action == "renewed":
             renewed_any = True
             lines.append("续期成功")
             append_service_header(lines, r)
-            append_server_status(lines, r)
             lines.extend((r.get("renewal_after") or r.get("renewal_before") or "Renewal 信息未获取到").splitlines())
+            append_server_details(lines, r)
 
         elif action == "failed":
             lines.append("续期失败")
             append_service_header(lines, r)
-            append_server_status(lines, r)
             if r.get("reason"):
                 lines.append(f"原因：{r['reason']}")
             latest = (r.get("renewal_after") or r.get("renewal_before") or "").strip()
             if latest:
                 lines.extend(latest.splitlines())
+            append_server_details(lines, r)
             page_notice = r.get("page_notice") or r.get("notice")
             if page_notice:
                 lines.append(f"页面提示：{page_notice}")
