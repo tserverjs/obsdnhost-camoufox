@@ -2049,7 +2049,8 @@ def format_wechat_message(results: list, beijing_time_str: str) -> str:
         payload = {"checked_at_beijing": beijing_time_str, "services": results}
         lines.append("")
         lines.append("JSON 数据（txt 格式）：")
-        lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
+        # 企业微信 text 单条上限 2048 字节：这里用紧凑 JSON，尽量保证整条通知一次发出
+        lines.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
     return "\n".join(lines)
 
