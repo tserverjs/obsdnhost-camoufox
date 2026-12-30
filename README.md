@@ -240,6 +240,16 @@ JSON 数据（txt 格式）：
 - 如果点击 Renew 后跳转到账单/结账页面，通常说明该续期需要手动支付，脚本会推送“可能需要手动支付”的说明。
 - 页面改版导致文案变化时，可调整 `renew-auto.py` 中的 `MARK_MANAGE_JS` / `EXTRACT_RENEWAL_JS` 里的按钮与字段匹配规则。
 
+## 🧬 人类化输入与点击
+
+- Camoucat 基于 Firefox，Playwright 驱动走的是 Juggler 协议，**不是 Chromium CDP**；因此无法直接使用 Chromium CDP 指令，也不应该为了“CDP”而换成 Chromium（Chrome 自动化特征反而更容易被识别）。
+- 当前脚本使用 Camoucat 自带的 `humanize=True`（myuri 人类鼠标轨迹/滚动/键盘）：
+  - 点击统一走 humanize 包装后的 Playwright `locator.click`，不再用底层 `page.mouse.down/up` 机械点击；
+  - 邮箱、密码改为逐字符 `keyboard.type` + 随机停顿输入，不用 `fill()` 一次性写入；
+  - Turnstile 点击坐标每次加随机抖动；
+  - 页面操作之间加入随机等待。
+- 这样做的效果等同于（且更适合 Firefox 内核的）人类化操作，比直接发 CDP 事件更自然。
+
 ## ⬆️ 关于 Camoucat 版本
 
 - 项目已从 `camoufox` 改名为 `camoucat`；`requirements.txt` 中写的是 `camoucat[geoip]`，**不固定版本**，每次运行都会安装最新版。

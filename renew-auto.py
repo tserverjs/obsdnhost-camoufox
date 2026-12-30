@@ -22,6 +22,7 @@ import glob
 import html as html_lib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -286,31 +287,61 @@ def trigger_ripple(page, x: float, y: float):
 
 
 def visual_click_locator(page, locator) -> bool:
-    """带 Canvas 红色圆圈特效的模拟点击"""
+    """
+    带 Canvas 红色圆圈高亮的人类化点击。
+
+    不直接使用 page.mouse.down/up 机械点击；点击交给 Camoucat humanize=True
+    包装后的 Playwright locator.click（内部走 myuri 人类鼠标轨迹/滚动/停顿）。
+    这里只在元素附近的随机位置绘制红色高亮，方便看录屏。
+    """
     try:
         locator.scroll_into_view_if_needed(timeout=5000)
-        time.sleep(0.3)
+        time.sleep(random.uniform(0.25, 0.6))
         box = locator.bounding_box()
         if box and box["width"] > 0 and box["height"] > 0:
-            x = box["x"] + box["width"] / 2
-            y = box["y"] + box["height"] / 2
+            x = box["x"] + box["width"] * random.uniform(0.35, 0.65)
+            y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
             print(f"  🎯 触发红色圆圈高亮点击: ({x:.1f}, {y:.1f})")
-            page.mouse.move(x, y, steps=10)
-            time.sleep(0.1)
             trigger_ripple(page, x, y)
-            time.sleep(0.15)
-            page.mouse.down()
-            time.sleep(0.08)
-            page.mouse.up()
-            time.sleep(0.2)
-            return True
-        else:
-            locator.click(force=True)
-            return True
+            time.sleep(random.uniform(0.15, 0.35))
+        # Camoucat humanize 接管 locator.click 的鼠标轨迹和滚轮行为
+        locator.click(timeout=8000)
+        time.sleep(random.uniform(0.2, 0.5))
+        return True
     except Exception as e:
-        print(f"  ⚠️ 坐标点击异常，降级原生点击: {e}")
+        print(f"  ⚠️ 点击异常，降级 force 点击: {e}")
         try:
-            locator.click(force=True)
+            locator.click(timeout=5000, force=True)
+            return True
+        except Exception:
+            return False
+
+
+def human_type(page, locator, text: str) -> bool:
+    """
+    模拟人类逐字输入：先点击聚焦，再按字符逐个通过 keyboard.type 输入，
+    每个字符之间加入随机停顿；不直接 fill() 一瞬间写入。
+    Camoucat humanize=True 会对 Playwright 的 click / keyboard.type 再叠加
+    myuri 的键鼠轨迹，比普通自动化更难被判定为机械操作。
+    """
+    try:
+        locator.scroll_into_view_if_needed(timeout=5000)
+        time.sleep(random.uniform(0.2, 0.5))
+        locator.click(timeout=8000)
+        time.sleep(random.uniform(0.15, 0.4))
+        try:
+            locator.fill("")
+        except Exception:
+            pass
+        for ch in str(text):
+            page.keyboard.type(ch)
+            time.sleep(random.uniform(0.06, 0.18))
+        time.sleep(random.uniform(0.15, 0.35))
+        return True
+    except Exception as e:
+        print(f"  ⚠️ 模拟输入失败，降级为 fill: {e}")
+        try:
+            locator.fill(text)
             return True
         except Exception:
             return False
@@ -585,7 +616,11 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                     body = frame.locator("body")
                     if body.count() > 0:
                         idx = click_attempt.get(key, 0)
-                        pos = click_positions[idx % len(click_positions)]
+                        base = click_positions[idx % len(click_positions)]
+                        pos = {
+                            "x": base["x"] + random.randint(-3, 3),
+                            "y": base["y"] + random.randint(-2, 2),
+                        }
                         click_attempt[key] = idx + 1
                         print(f"  🎯 点击 Turnstile 组件区域 {pos}，等待验证…")
                         try:
@@ -1208,14 +1243,13 @@ def login(page) -> tuple:
                 page.wait_for_timeout(2000)
                 continue
 
-            visual_click_locator(page, email_input)
-            email_input.fill(ACCOUNT_USER)
-            time.sleep(0.3)
+            # 使用逐字、带随机停顿的人类化输入（不要用 fill 一瞬间写入）
+            human_type(page, email_input, ACCOUNT_USER)
+            time.sleep(random.uniform(0.25, 0.55))
 
             password_input = page.locator("#password")
-            visual_click_locator(page, password_input)
-            password_input.fill(ACCOUNT_PASS)
-            time.sleep(0.5)
+            human_type(page, password_input, ACCOUNT_PASS)
+            time.sleep(random.uniform(0.35, 0.7))
 
             turnstile_ok = ensure_turnstile_passed(page, timeout=60, scope="#login")
             shot(page, "02_turnstile_check" if attempt == 1 else f"02_turnstile_check_attempt{attempt}")
