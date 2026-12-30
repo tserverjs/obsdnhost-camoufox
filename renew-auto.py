@@ -73,6 +73,9 @@ WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
 # 点击 Start 后等待状态离开 Offline（正常变为 Starting，或直接 Online）的最长秒数
 SERVER_START_WAIT_SECONDS = int(os.getenv("SERVER_START_WAIT_SECONDS", "30") or "30")
 
+# 登录最多尝试次数（Turnstile 失败 / 页面加载超时时会重新加载登录页重试）
+LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "4") or "4")
+
 # Turnstile sitekey：优先用环境变量覆盖，其次从当前页面动态提取，最后用兜底值。
 # 站点会更换 sitekey（2026-12-27 实测从旧 key 换成了 0x4AAAAAAHAGocu-WqtMToBD）。
 TURNSTILE_SITEKEY = os.getenv("TURNSTILE_SITEKEY", "").strip()
@@ -499,7 +502,9 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
     print(f"🛡️ 开始进行 Turnstile 验证检查（{label}）...")
     deadline = time.time() + timeout
     last_click = {}
+    click_attempt = {}
     last_debug = 0.0
+    feedback_count = 0
     click_positions = [{"x": 30, "y": 32}, {"x": 45, "y": 32}, {"x": 60, "y": 32}]
 
     while time.time() < deadline:
@@ -517,8 +522,11 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                 name = getattr(f, "name", "") or ""
                 if "challenges.cloudflare.com" not in url:
                     continue
+                # 排除 -fr 反馈报告 frame，否则会把它当作验证组件点击
+                if name.endswith("-fr"):
+                    continue
                 if widget_ids:
-                    if any(w and (w == name or w in name or w in url) for w in widget_ids):
+                    if any(w and (w == name or w in url) for w in widget_ids):
                         cf_frames.append(f)
                 elif (
                     "turnstile" in url
@@ -528,6 +536,20 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                     cf_frames.append(f)
         except Exception:
             cf_frames = []
+
+        # 出现 Turnstile 反馈报告 frame 通常意味着本次验证已失败；
+        # 不干等 60 秒，尽快返回给上层重新加载页面重试。
+        try:
+            fb = [
+                f for f in page.frames
+                if (getattr(f, "name", "") or "").endswith("-fr")
+            ]
+            feedback_count = feedback_count + 1 if fb else 0
+            if feedback_count >= 2:
+                print("  ⚠️ 检测到 Turnstile 失败反馈报告（Feedback），结束本轮验证")
+                return False
+        except Exception:
+            pass
 
         for frame in cf_frames:
             key = (
@@ -551,21 +573,23 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                 except Exception:
                     pass
 
-            # 2b) 否则点击 iframe 内复选框常见坐标
+            # 2b) 否则轮换点击 iframe 内复选框常见坐标（每次点击一个位置，降低重复点击干扰）
             if not clicked:
                 try:
                     body = frame.locator("body")
                     if body.count() > 0:
-                        print("  🎯 点击 Turnstile 组件区域，等待验证…")
-                        for pos in click_positions:
-                            try:
-                                body.click(position=pos, timeout=2000)
-                            except Exception:
-                                pass
-                            time.sleep(0.3)
-                            if get_turnstile_token(page, scope):
-                                print("  🎉 Turnstile 验证通过（Token 已生成）")
-                                return True
+                        idx = click_attempt.get(key, 0)
+                        pos = click_positions[idx % len(click_positions)]
+                        click_attempt[key] = idx + 1
+                        print(f"  🎯 点击 Turnstile 组件区域 {pos}，等待验证…")
+                        try:
+                            body.click(position=pos, timeout=2000)
+                        except Exception:
+                            pass
+                        time.sleep(0.3)
+                        if get_turnstile_token(page, scope):
+                            print("  🎉 Turnstile 验证通过（Token 已生成）")
+                            return True
                 except Exception as e:
                     print(f"  ℹ️ Turnstile 点击尝试失败: {e}")
             last_click[key] = time.time()
@@ -1151,69 +1175,105 @@ EXTRACT_SERVER_INFO_JS = r"""
 
 # ==================== 登录流程 ====================
 def login(page) -> tuple:
-    """打开登录页 -> 填账号密码 -> Turnstile -> 提交登录。返回 (是否成功, 失败原因)"""
-    print(f"🌐 打开登录页: {LOGIN_URL}")
-    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(3000)
-    shot(page, "01_login_page")
-
-    email_input = page.locator("#email")
-    email_input.wait_for(state="visible", timeout=15000)
-    visual_click_locator(page, email_input)
-    email_input.fill(ACCOUNT_USER)
-    time.sleep(0.3)
-
-    password_input = page.locator("#password")
-    visual_click_locator(page, password_input)
-    password_input.fill(ACCOUNT_PASS)
-    time.sleep(0.5)
-
-    turnstile_ok = ensure_turnstile_passed(page, timeout=60, scope="#login")
-    shot(page, "02_turnstile_check")
-    if not turnstile_ok:
-        return False, "Cloudflare Turnstile 验证未通过"
-
-    submit_btn = page.locator('#login button[type="submit"]')
-    if submit_btn.count() == 0:
-        submit_btn = page.locator('button[type="submit"]')
-    if submit_btn.count() > 0:
-        visual_click_locator(page, submit_btn.first)
-    else:
-        password_input.press("Enter")
-
-    # 等待跳转离开登录页（或页面上出现 Active Services）
-    deadline = time.time() + 30
-    while time.time() < deadline:
+    """打开登录页 -> 填账号密码 -> Turnstile -> 提交登录；失败/超时时自动重试。"""
+    last_error = "登录失败"
+    for attempt in range(1, LOGIN_MAX_ATTEMPTS + 1):
+        print(f"🌐 登录尝试 {attempt}/{LOGIN_MAX_ATTEMPTS}: 打开登录页: {LOGIN_URL}")
         try:
-            if "login" not in page.url.lower():
-                break
-            if re.search(r"active services|活跃服务", body_text(page), re.I):
-                break
-        except Exception:
-            pass
-        time.sleep(0.7)
+            # 清掉旧 cookie，避免上一轮失败/挑战状态影响本轮 Turnstile
+            try:
+                page.context.clear_cookies()
+            except Exception:
+                pass
+            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(3000)
+            shot(page, "01_login_page" if attempt == 1 else f"01_login_page_attempt{attempt}")
 
-    page.wait_for_timeout(1500)
-    shot(page, "03_after_login")
+            email_input = page.locator("#email")
+            try:
+                email_input.wait_for(state="visible", timeout=20000)
+            except Exception as e:
+                last_error = (
+                    "登录页未显示邮箱输入框（可能被 Cloudflare 拦截或页面加载超时）"
+                    f": {str(e).splitlines()[0]}"
+                )
+                print(f"  ⚠️ 第 {attempt} 次尝试失败: {last_error}")
+                shot(page, f"login_attempt{attempt}_email_missing")
+                page.wait_for_timeout(2000)
+                continue
 
-    if "login" in page.url.lower():
-        err = "登录失败，仍停留在登录页"
-        try:
-            txt = body_text(page)
-            m = re.search(
-                r"(these credentials[^\n]*|invalid[^\n]*|captcha[^\n]*|incorrect[^\n]*|error[^\n]*)",
-                txt,
-                re.I,
-            )
-            if m:
-                err += f"：{m.group(1).strip()}"
-        except Exception:
-            pass
-        return False, err
+            visual_click_locator(page, email_input)
+            email_input.fill(ACCOUNT_USER)
+            time.sleep(0.3)
 
-    print(f"✅ 登录成功，当前页面: {page.url}")
-    return True, ""
+            password_input = page.locator("#password")
+            visual_click_locator(page, password_input)
+            password_input.fill(ACCOUNT_PASS)
+            time.sleep(0.5)
 
+            turnstile_ok = ensure_turnstile_passed(page, timeout=60, scope="#login")
+            shot(page, "02_turnstile_check" if attempt == 1 else f"02_turnstile_check_attempt{attempt}")
+            if not turnstile_ok:
+                last_error = "Cloudflare Turnstile 验证未通过"
+                print(f"  ⚠️ 第 {attempt} 次尝试失败: {last_error}")
+                page.wait_for_timeout(2000)
+                continue
+
+            submit_btn = page.locator('#login button[type="submit"]')
+            if submit_btn.count() == 0:
+                submit_btn = page.locator('button[type="submit"]')
+            if submit_btn.count() > 0:
+                visual_click_locator(page, submit_btn.first)
+            else:
+                password_input.press("Enter")
+
+            # 等待跳转离开登录页（或页面上出现 Active Services）
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                try:
+                    if "login" not in page.url.lower():
+                        break
+                    if re.search(r"active services|活跃服务", body_text(page), re.I):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.7)
+
+            page.wait_for_timeout(1500)
+            shot(page, "03_after_login" if attempt == 1 else f"03_after_login_attempt{attempt}")
+
+            if "login" in page.url.lower():
+                err = "登录失败，仍停留在登录页"
+                try:
+                    txt = body_text(page)
+                    m = re.search(
+                        r"(these credentials[^\n]*|invalid[^\n]*|captcha[^\n]*|incorrect[^\n]*|error[^\n]*)",
+                        txt,
+                        re.I,
+                    )
+                    if m:
+                        err += f"：{m.group(1).strip()}"
+                except Exception:
+                    pass
+                last_error = err
+                print(f"  ⚠️ 第 {attempt} 次尝试失败: {err}")
+                page.wait_for_timeout(2000)
+                continue
+
+            print(f"✅ 登录成功，当前页面: {page.url}")
+            return True, ""
+        except Exception as e:
+            first_line = str(e).splitlines()[0] if str(e) else str(e)
+            last_error = f"登录异常: {first_line}"
+            print(f"  ⚠️ 第 {attempt} 次尝试异常: {first_line}")
+            try:
+                shot(page, f"login_attempt{attempt}_exception")
+            except Exception:
+                pass
+            page.wait_for_timeout(2000)
+            continue
+
+    return False, f"{last_error}（已尝试 {LOGIN_MAX_ATTEMPTS} 次）"
 
 # ==================== Dashboard / Active Services ====================
 def load_dashboard(page) -> dict:

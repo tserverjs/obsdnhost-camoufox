@@ -80,6 +80,7 @@
 | `MAX_SERVICES` | 否 | `10` | 最多处理的 Active Services 数量 |
 | `RENEW_WAIT_SECONDS` | 否 | `45` | 点击 Renew 后等待到期时间变化的最长秒数 |
 | `SERVER_START_WAIT_SECONDS` | 否 | `30` | 点击 Start 后等待状态变为 Starting/Online 的最长秒数 |
+| `LOGIN_MAX_ATTEMPTS` | 否 | `4` | 登录最多尝试次数；邮箱框未出现或 Turnstile 未通过时自动清 cookie、重载登录页重试 |
 
 ### GitHub Actions 工作流额外使用
 
@@ -235,6 +236,7 @@ JSON 数据（txt 格式）：
   - `screenshots/*_final_detail.png`：续期后的页面。
 - 如果点击 Renew 后页面提示 `The CAPTCHA is required.`，说明续期表单的 Turnstile 没有通过。脚本会自动定位 `#free-renewal` 表单内的第二个 Turnstile（iframe 在 Shadow DOM 中，需通过 `page.frames` 处理），通过隐藏 input `cf-turnstile-response` 检查 token。
 - 如果日志里看到 Turnstile 显示“站点密钥无效”，说明站点更换了 sitekey。当前版本会动态从页面脚本中提取最新 sitekey（并保留 `TURNSTILE_SITEKEY` 环境变量覆盖），无需手工改代码。
+- 登录页报 `#email` 等待超时（页面被 Cloudflare 拦截/加载慢）或登录 Turnstile 失败时，脚本会自动清 cookie、重新打开登录页并重试，最多 `LOGIN_MAX_ATTEMPTS` 次；遇到 Turnstile 反馈报告 frame 会提前判定失败，不再空等 60 秒。
 - 如果点击 Renew 后跳转到账单/结账页面，通常说明该续期需要手动支付，脚本会推送“可能需要手动支付”的说明。
 - 页面改版导致文案变化时，可调整 `renew-auto.py` 中的 `MARK_MANAGE_JS` / `EXTRACT_RENEWAL_JS` 里的按钮与字段匹配规则。
 
