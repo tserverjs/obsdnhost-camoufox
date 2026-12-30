@@ -1,6 +1,6 @@
-# 🖥️ OBSDNHOST 自动续期监控（Camoufox 版）
+# 🖥️ OBSDNHOST 自动续期监控（Camoucat 版，原 Camoufox）
 
-本项目参考 [tserverjs/acl-camoufox](https://github.com/tserverjs/acl-camoufox) 编写，使用 Python + [Camoufox](https://camoufox.com)（开源、免费、无需 license key 的反检测 Firefox 浏览器），自动完成 OBSDNHOST 的登录、进入服务详情页、点击 **Renew** 续期，并在续期成功后通过企业微信机器人推送中文美化后的最新 Renewal 信息（附 JSON 文本数据）。
+本项目参考 [tserverjs/acl-camoufox](https://github.com/tserverjs/acl-camoufox) 编写，使用 Python + [Camoucat](https://github.com/daijro/camoucat)（原 Camoufox，开源、免费、无需 license key 的反检测 Firefox 浏览器），自动完成 OBSDNHOST 的登录、进入服务详情页、点击 **Renew** 续期，并在续期成功后通过企业微信机器人推送中文美化后的最新 Renewal 信息（附 JSON 文本数据）。
 
 ## ✨ 功能流程
 
@@ -49,7 +49,7 @@
 ```text
 .
 ├── renew-auto.py                                 # 主 Python 自动续期脚本
-├── requirements.txt                              # Python 依赖（camoufox 固定 0.5.9）
+├── requirements.txt                              # Python 依赖（camoucat 不固定版本，自动取最新版）
 ├── setup_secrets.py                              # 一键写入 Actions Secrets（libsodium 加密）
 ├── trigger_workflows.py                          # 外部定时触发 workflow_dispatch
 ├── .github/
@@ -73,8 +73,8 @@
 | `OBSDNHOST_LOGIN_URL` | 否 | `https://obsdnhost.com/login` | 登录页地址 |
 | `OBSDNHOST_DASHBOARD_URL` | 否 | `https://obsdnhost.com/dashboard` | 登录后的控制台地址 |
 | `HEADLESS` | 否 | `virtual` | `virtual`（推荐，CI 无头）/ `true` / `false`（本地有显示器） |
-| `CAMOUFOX_OS` | 否 | `windows` | 伪装 OS 指纹：`windows` / `macos` / `linux` |
-| `CAMOUFOX_LOCALE` | 否 | `zh-CN` | 浏览器语言 |
+| `CAMOUFOX_OS` | 否 | `windows` | 伪装 OS 指纹：`windows` / `macos` / `linux`；`geoip=True` 始终开启，按出口 IP 对齐时区/地区/WebRTC |
+| `CAMOUFOX_LOCALE` | 否 | `en-US` | 浏览器语言（默认 en-US 与 GitHub 出口 IP 更一致；使用代理时可设为对应地区语言） |
 | `ENABLE_VIDEO` | 否 | `true` | 是否录屏；`false` 可关闭 |
 | `WATCHDOG_SECONDS` | 否 | `900` | 看门狗硬超时（秒），超时后强制退出并推送告警 |
 | `MAX_SERVICES` | 否 | `10` | 最多处理的 Active Services 数量 |
@@ -99,11 +99,11 @@
 
 ```bash
 pip install --upgrade pip
-# 固定 camoufox==0.5.9：0.5.10b0 起内核拆分出 camoucore，行为有变动
-pip install -r requirements.txt
-python -m camoufox fetch
+# requirements.txt 不固定版本，安装最新版 Camoucat（原 Camoufox）
+pip install --upgrade -r requirements.txt
+python -m camoucat fetch
 
-# 如果 camoufox fetch 报 GitHub API 限流（403 rate limit exceeded）：
+# 如果 camoucat fetch 报 GitHub API 限流（403 rate limit exceeded）：
 # export GITHUB_TOKEN=ghp_xxx 后重试
 
 export OBSDNHOST_USER="your_email@example.com"
@@ -147,7 +147,7 @@ export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
 python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
 ```
 
-工作流会自动安装中文字体、locale、Xvfb、Camoufox（固定 `0.5.9`）、Firefox 运行库和录屏 ffmpeg，并上传以下 Artifacts：
+工作流会自动安装中文字体、locale、Xvfb、最新版 Camoucat（原 Camoufox，不固定版本）、Firefox 运行库和录屏 ffmpeg，并上传以下 Artifacts：
 
 - `obsdnhost-screenshots-<run_id>-<run_attempt>`：所有调试截图，以及 `renewal_result.json` / `renewal_result.txt`；
 - `obsdnhost-video-<run_id>-<run_attempt>`：操作录屏 `videos/obsdnhost-renew.webm`。
@@ -240,8 +240,15 @@ JSON 数据（txt 格式）：
 - 如果点击 Renew 后跳转到账单/结账页面，通常说明该续期需要手动支付，脚本会推送“可能需要手动支付”的说明。
 - 页面改版导致文案变化时，可调整 `renew-auto.py` 中的 `MARK_MANAGE_JS` / `EXTRACT_RENEWAL_JS` 里的按钮与字段匹配规则。
 
+## ⬆️ 关于 Camoucat 版本
+
+- 项目已从 `camoufox` 改名为 `camoucat`；`requirements.txt` 中写的是 `camoucat[geoip]`，**不固定版本**，每次运行都会安装最新版。
+- 代码优先 `from camoucat.sync_api import Camoucat`，并提供旧版 `camoufox` 回退，兼容本地仅安装旧包的环境。
+- 默认 `CAMOUFOX_LOCALE=en-US`，并始终启用 `geoip=True` 与 `disable_coop=True`，让时区/地区/WebRTC 与出口 IP 更一致，同时便于点击 Turnstile 的跨域 iframe。
+- 若某次最新版出现兼容问题，可临时在 `requirements.txt` 固定版本排查，修复后去掉版本号即可。
+
 ## ⚠️ 说明
 
-- Camoufox 完全免费、开源，无需 license key。
+- Camoucat（原 Camoufox）完全免费、开源，无需 license key；依赖不固定版本，自动使用 PyPI 最新版。
 - 凭证仅从环境变量读取，不会写入代码或日志。
 - 请遵守 OBSDNHOST 的服务条款，合理设置自动续期频率。

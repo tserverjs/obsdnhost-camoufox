@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-OBSDNHOST 自动登录与服务器续期监控脚本（Camoufox 版）
+OBSDNHOST 自动登录与服务器续期监控脚本（Camoucat/Camoufox 版）
 
 流程：
 1. 打开 https://obsdnhost.com/login ，输入邮箱和密码并处理 Cloudflare Turnstile；
@@ -15,7 +15,7 @@ OBSDNHOST 自动登录与服务器续期监控脚本（Camoufox 版）
 5. 将中文美化的结果（附带 JSON txt 数据）发送到企业微信机器人。
 
 参考项目：https://github.com/tserverjs/acl-camoufox
-（复用其 Camoufox 启动方式、Turnstile 处理、企微分片发送、看门狗等基础设施）
+（复用其 反检测浏览器启动方式、Turnstile 处理、企微分片发送、看门狗等基础设施）
 """
 
 import glob
@@ -31,7 +31,13 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin
 
 import requests
-from camoufox.sync_api import Camoufox
+
+# Camoufox 已改名为 Camoucat（0.5.11 之后 PyPI 包名为 camoucat），优先用新版；
+# 本地若只安装了旧 camoufox 包则自动回退，便于兼容旧环境。
+try:
+    from camoucat.sync_api import Camoucat as BrowserLauncher
+except ImportError:
+    from camoufox.sync_api import Camoufox as BrowserLauncher
 
 # ==================== 配置项 ====================
 LOGIN_URL = os.getenv("OBSDNHOST_LOGIN_URL", "https://obsdnhost.com/login")
@@ -44,16 +50,16 @@ ACCOUNT_PASS = os.getenv("OBSDNHOST_PASS", "")
 PROXY_SERVER = os.getenv("PROXY_SERVER", "")
 WECHAT_WEBHOOK_KEY = os.getenv("WECHAT_WEBHOOK_KEY", "")
 
-# Camoufox 完全免费，无需 license key。
+# Camoucat（原 Camoufox）完全免费，无需 license key。
 # HEADLESS 在 GitHub Actions (Linux) 上建议设为 "virtual"：
-#   - "virtual" : Camoufox 自带虚拟显示（最稳，headless 最不易被识别）
+#   - "virtual" : Camoucat 自带虚拟显示（最稳，headless 最不易被识别）
 #   - "true"    : 纯 headless
 #   - "false"   : headed（本地有显示器时）
 CAMOUFOX_HEADLESS = os.getenv("HEADLESS", "virtual")
 # 伪装 OS 指纹。可选: "windows" / "macos" / "linux"。
 CAMOUFOX_OS = os.getenv("CAMOUFOX_OS", "windows")
 # 浏览器语言
-CAMOUFOX_LOCALE = os.getenv("CAMOUFOX_LOCALE", "zh-CN")
+CAMOUFOX_LOCALE = os.getenv("CAMOUFOX_LOCALE", "en-US")
 
 VIDEO_DIR = "./videos"
 SCREENSHOT_DIR = "./screenshots"
@@ -188,7 +194,7 @@ def _kill_stuck_browser() -> None:
     """兜底清理残留浏览器进程（按可执行文件名精确匹配，避免误杀自身）。"""
     if sys.platform.startswith("win"):
         return
-    for name in ("camoufox", "firefox", "firefox-bin"):
+    for name in ("camoucat", "camoufox", "firefox", "firefox-bin"):
         try:
             subprocess.run(
                 ["pkill", "-x", name], capture_output=True, timeout=10, check=False
@@ -2167,7 +2173,7 @@ def main():
         send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
         sys.exit(2)
 
-    # 解析 Camoufox 的 headless 取值
+    # 解析浏览器的 headless 取值
     if CAMOUFOX_HEADLESS.lower() == "false":
         headless_opt: object = False
     elif CAMOUFOX_HEADLESS.lower() == "true":
@@ -2180,8 +2186,12 @@ def main():
         "humanize": True,
         "os": CAMOUFOX_OS,
         "locale": CAMOUFOX_LOCALE,
-        "geoip": bool(PROXY_SERVER),
+        # 始终启用 geoip：有代理时按代理出口 IP，无代理时按本机出口 IP，
+        # 让时区/地区/WebRTC 与 IP 保持一致（Turnstile 对指纹一致性敏感）。
+        "geoip": True,
         "canvas_noise": True,
+        # 允许跨域 iframe（如 Turnstile 复选框）点击
+        "disable_coop": True,
         "i_know_what_im_doing": True,
     }
     launch_kwargs["firefox_user_prefs"] = {
@@ -2205,7 +2215,7 @@ def main():
             pass
 
     try:
-        with Camoufox(**launch_kwargs) as browser:
+        with BrowserLauncher(**launch_kwargs) as browser:
             context, video_ok = create_context(
                 browser,
                 {

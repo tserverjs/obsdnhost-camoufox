@@ -1,2 +1,3 @@
-camoufox[geoip]==0.5.9
+# 不固定版本：每次安装取最新版 Camoucat（原 Camoufox）
+camoucat[geoip]
 requests

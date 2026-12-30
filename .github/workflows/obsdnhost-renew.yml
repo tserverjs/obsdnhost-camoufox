@@ -1,4 +1,4 @@
-name: 🖥️ OBSDNHOST 自动续期（Camoufox 免费版）
+name: 🖥️ OBSDNHOST 自动续期（Camoucat 免费版）
 
 on:
   schedule:
@@ -29,12 +29,12 @@ jobs:
       - name: 🐍 Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'   # Camoufox 0.5.10+ 要求 Python 3.11+
+          python-version: '3.12'
 
       - name: 📦 安装系统依赖（中文字体 + 中文 locale）
         run: |
           sudo apt-get update -o Acquire::Retries=3
-          # fonts-*: 中文字体；xvfb + util-linux(setpriv): Camoufox headless="virtual" 运行需要
+          # fonts-*: 中文字体；xvfb + util-linux(setpriv): Camoucat headless="virtual" 运行需要
           sudo apt-get install -y --no-install-recommends \
             fonts-wqy-zenhei fonts-wqy-microhei locales \
             xvfb util-linux
@@ -49,28 +49,28 @@ jobs:
           echo "--- 可用 locale ---"
           locale -a | grep -i zh || echo "（未生成 zh locale，浏览器 UI 语言可能回落 en-US）"
 
-      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoufox
+      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoucat
         env:
-          # camoufox fetch 会调 GitHub API 查 release，不认证会被限流（403 rate limit exceeded）
+          # camoucat fetch 会调 GitHub API 查 release，不认证会被限流（403 rate limit exceeded）
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           pip install --upgrade pip
-          # 固定 camoufox==0.5.9：0.5.10b0 起内核拆分出 camoucore，行为有变动
-          pip install -r requirements.txt
+          # 不固定版本，每次安装最新版 Camoucat（原 Camoufox）
+          pip install --upgrade -r requirements.txt
 
           # 下载隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型；限流时重试
           ok=0
           for attempt in 1 2 3 4 5; do
-            if python -m camoufox fetch; then ok=1; break; fi
-            echo "::warning title=camoufox fetch::第 ${attempt} 次失败，10s 后重试"
+            if python -m camoucat fetch; then ok=1; break; fi
+            echo "::warning title=camoucat fetch::第 ${attempt} 次失败，10s 后重试"
             sleep 10
           done
           if [ "$ok" != "1" ]; then
-            echo "::error title=camoufox fetch::内核下载失败（多为 GitHub API 限流），请稍后重跑"
+            echo "::error title=camoucat fetch::内核下载失败（多为 GitHub API 限流），请稍后重跑"
             exit 1
           fi
 
-          # Camoufox 基于 Firefox，装齐 Firefox 所需系统运行库
+          # Camoucat 基于 Firefox，装齐 Firefox 所需系统运行库
           sudo -E "$(which python)" -m playwright install-deps firefox \
             || echo "::warning title=Firefox 运行库::install-deps 失败，继续尝试运行（多数库在 ubuntu-latest 上已预装）"
 
@@ -116,15 +116,15 @@ jobs:
             echo "PROXY_SERVER=" >> $GITHUB_ENV
           fi
 
-      - name: 🔄 运行 OBSDNHOST 自动续期脚本（Camoufox headless=virtual）
+      - name: 🔄 运行 OBSDNHOST 自动续期脚本（Camoucat headless=virtual）
         env:
           OBSDNHOST_USER: ${{ secrets.OBSDNHOST_USER }}
           OBSDNHOST_PASS: ${{ secrets.OBSDNHOST_PASS }}
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
-          # Camoufox 完全免费，无需 license key
-          HEADLESS: "virtual"     # Camoufox 自带虚拟显示，无需 xvfb；最不易被识别
+          # Camoucat（原 Camoufox）完全免费，无需 license key
+          HEADLESS: "virtual"     # Camoucat 自带虚拟显示，无需 xvfb；最不易被识别
           CAMOUFOX_OS: "windows"  # 伪装 Windows 指纹
-          CAMOUFOX_LOCALE: ${{ vars.CAMOUFOX_LOCALE || 'zh-CN' }}
+          CAMOUFOX_LOCALE: ${{ vars.CAMOUFOX_LOCALE || 'en-US' }}
           # 录屏开关：仓库变量 ENABLE_VIDEO=false 可彻底关闭（脚本内也有 ffmpeg 缺失自动降级）
           ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
           # 硬超时保护：超时自动中止并推送企微告警
