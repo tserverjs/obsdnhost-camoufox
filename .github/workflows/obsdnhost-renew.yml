@@ -1,4 +1,4 @@
-name: 🖥️ OBSDNHOST 自动续期（Camoucat 免费版）
+name: 🖥️ OBSDNHOST 自动续期（Camoucat）
 
 on:
   schedule:
@@ -11,6 +11,13 @@ on:
 env:
   TZ: Asia/Shanghai      # 全局配置为北京时间时区
   PYTHONUNBUFFERED: '1'
+
+concurrency:
+  group: obsdnhost-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write      # 需要向 GitHub Release 上传 webm 录屏（非 zip）
 
 jobs:
   monitor:
@@ -29,9 +36,10 @@ jobs:
       - name: 📦 安装系统依赖（中文字体 + 中文 locale）
         run: |
           sudo apt-get update -o Acquire::Retries=3
-          # fonts-*: 中文字体。Camoucat headless=true 为原生无头模式，无需 Xvfb。
+          # fonts-*: 中文字体；xvfb: 与 bothosting-camoufox 工作流保持同步
           sudo apt-get install -y --no-install-recommends \
-            fonts-wqy-zenhei fonts-wqy-microhei locales
+            fonts-wqy-zenhei fonts-wqy-microhei locales \
+            xvfb
           sudo sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/' /etc/locale.gen || true
           sudo locale-gen zh_CN.UTF-8 || echo "::warning title=locale-gen::中文 locale 生成失败，浏览器 UI 可能仍为英文（不影响 navigator.language=zh-CN）"
           echo "✅ 已安装中文字体并生成 zh_CN.UTF-8 locale"
@@ -43,37 +51,22 @@ jobs:
           echo "--- 可用 locale ---"
           locale -a | grep -i zh || echo "（未生成 zh locale，浏览器 UI 语言可能回落 en-US）"
 
-      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoucat
-        env:
-          # camoucat fetch 会调 GitHub API 查 release，不认证会被限流（403 rate limit exceeded）
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 下载 Camoucat 隐身浏览器
         run: |
           pip install --upgrade pip
-          # 不固定版本，每次安装最新版 Camoucat（原 Camoufox）
           pip install --upgrade -r requirements.txt
-
-          # 下载隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型；限流时重试
-          ok=0
-          for attempt in 1 2 3 4 5; do
-            if python -m camoucat fetch; then ok=1; break; fi
-            echo "::warning title=camoucat fetch::第 ${attempt} 次失败，10s 后重试"
-            sleep 10
-          done
-          if [ "$ok" != "1" ]; then
-            echo "::error title=camoucat fetch::内核下载失败（多为 GitHub API 限流），请稍后重跑"
-            exit 1
-          fi
-
+          python -m camoucat fetch || echo "::warning title=Camoucat::camoucat fetch 失败，首次启动时会自动下载"
           # Camoucat 基于 Firefox，装齐 Firefox 所需系统运行库
           sudo -E "$(which python)" -m playwright install-deps firefox \
             || echo "::warning title=Firefox 运行库::install-deps 失败，继续尝试运行（多数库在 ubuntu-latest 上已预装）"
 
-      - name: 🎬 安装 Playwright 录屏 ffmpeg（必须与 pip 版 playwright 版本匹配）
+      - name: 🎬 检查系统 ffmpeg 与 Playwright 录屏
         run: |
+          ffmpeg -version | head -1 || echo "::warning title=录屏不可用::未找到系统 ffmpeg，本次不生成操作视频（截图与续期流程不受影响）"
           # 注意：必须用 `python -m playwright`，不要用 npm/npx 版 playwright，
           # 否则 ffmpeg 版本目录对不上，脚本会找不到自己的 ffmpeg。
           python -m playwright install ffmpeg
-          python renew-auto.py --check-ffmpeg || echo "::warning title=录屏不可用::未找到 Playwright ffmpeg，本次不生成操作视频（截图与续期流程不受影响）"
+          python renew-auto.py --check-ffmpeg || echo "::warning title=录屏不可用::录屏环境不完整，本次不生成操作视频（截图与续期流程不受影响）"
 
       - name: 🌐 启动 GOST 代理隧道（支持失败自动降级直连）
         id: proxy_setup
@@ -126,20 +119,19 @@ jobs:
           fi
           exit 0
 
-      - name: 🔄 运行 OBSDNHOST 自动续期脚本（Camoucat headless=true）
+      - name: 🔄 运行 OBSDNHOST 自动续期脚本（Camoucat）
         env:
           OBSDNHOST_USER: ${{ secrets.OBSDNHOST_USER }}
           OBSDNHOST_PASS: ${{ secrets.OBSDNHOST_PASS }}
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
-          # Camoucat（原 Camoufox）完全免费，无需 license key
-          CAMOUCAT_HEADLESS: "true"   # 新版 Camoucat 推荐的原生无头模式（virtual 已弃用）
-          # 标准构建默认使用宿主 OS 身份最隐蔽；跨 OS 身份需 Pro 或接受泄漏风险
           CAMOUCAT_OS: ${{ vars.CAMOUCAT_OS || 'linux' }}
-          CAMOUCAT_LOCALE: ${{ vars.CAMOUCAT_LOCALE || vars.CAMOUFOX_LOCALE || 'en-US' }}
+          CAMOUCAT_HEADLESS: "true"
           CAMOUCAT_HUMANIZE: "true"
           CAMOUCAT_DISABLE_COOP: "true"
           CAMOUCAT_MAIN_WORLD_EVAL: "true"
           CAMOUCAT_I_KNOW: "true"
+          CAMOUCAT_GEOIP: "true"
+          BROWSER_LOCALE: ${{ vars.BROWSER_LOCALE || vars.CAMOUCAT_LOCALE || vars.CAMOUFOX_LOCALE || 'en-US' }}
           # 录屏开关：仓库变量 ENABLE_VIDEO=false 可彻底关闭（脚本内也有 ffmpeg 缺失自动降级）
           ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
           # 硬超时保护：超时自动中止并推送企微告警
@@ -147,12 +139,15 @@ jobs:
           MAX_SERVICES: "10"
           RENEW_WAIT_SECONDS: "45"
           TURNSTILE_TIMEOUT: "90"
+          SERVER_START_WAIT_SECONDS: "30"
+          LOGIN_MAX_ATTEMPTS: "4"
         run: |
           echo "⏰ 当前运行时间（北京时间）：$(date)"
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"
-          echo "🀄 浏览器语言: ${CAMOUCAT_LOCALE}"
+          echo "🀄 浏览器语言: ${BROWSER_LOCALE}"
           echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
-          python renew-auto.py
+          set -o pipefail
+          python renew-auto.py 2>&1 | tee run.log
 
       - name: 🔎 检查截图与录屏文件
         if: always()
@@ -175,11 +170,68 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: 🎬 上传操作录屏
+      - name: 🎬 上传 webm 录屏到 Release（直接下载，非 zip）
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: obsdnhost-video-${{ github.run_id }}-${{ github.run_attempt }}
-          path: "videos/*.webm"
-          if-no-files-found: ignore   # 录屏降级关闭时不报错
-          retention-days: 7
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: recording-latest
+        run: |
+          VIDEO_FILE="videos/obsdnhost-renew.webm"
+          if [ ! -f "$VIDEO_FILE" ]; then
+            # 兜底：脚本重命名失败时，取本次最新生成的 webm 并复制为固定文件名
+            SRC="$(ls -t videos/*.webm 2>/dev/null | head -n 1 || true)"
+            if [ -n "$SRC" ]; then
+              cp "$SRC" "$VIDEO_FILE"
+            else
+              echo "ℹ️ 本次未生成录屏，跳过 Release 上传"
+              exit 0
+            fi
+          fi
+
+          # GitHub Actions 的 artifact 下载时一定会被打包成 zip；
+          # 把 webm 作为 Release 附件上传后，可以直接下载/播放原始 webm 文件。
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "ℹ️ Release ${RELEASE_TAG} 已存在，覆盖本次录屏附件"
+          else
+            gh release create "$RELEASE_TAG" \
+              --title "🎬 OBSDNHOST 最近一次续期录屏" \
+              --notes "由 GitHub Actions 自动更新：每次运行覆盖此附件，直接下载即为 webm 文件（非 zip 压缩包）。" \
+              --prerelease \
+              || echo "::warning title=录屏 Release::创建 Release 失败（请确认 Actions 具有 contents: write 权限）"
+          fi
+
+          if gh release upload "$RELEASE_TAG" "$VIDEO_FILE" --clobber; then
+            URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/obsdnhost-renew.webm"
+            echo "✅ 录屏已上传，直接下载地址：${URL}"
+            {
+              echo "### 🎬 本次运行录屏"
+              echo ""
+              echo "直接下载（webm，非 zip）：${URL}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=录屏 Release::上传 webm 失败（请确认 Actions 具有 contents: write 权限）"
+          fi
+
+      - name: 📤 上传运行日志到 Release（失败排查用）
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: recording-latest
+        run: |
+          LOG_FILE="run.log"
+          if [ ! -f "$LOG_FILE" ]; then
+            echo "ℹ️ 未生成 run.log，跳过日志上传"
+            exit 0
+          fi
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "🎬 OBSDNHOST 最近一次续期录屏" \
+              --notes "由 GitHub Actions 自动更新：每次运行覆盖此附件（webm 录屏与 run.log 运行日志）。" \
+              --prerelease \
+              || echo "::warning title=运行日志 Release::创建 Release 失败"
+          fi
+          if gh release upload "$RELEASE_TAG" "$LOG_FILE" --clobber; then
+            echo "✅ 运行日志已上传：https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/run.log"
+          else
+            echo "::warning title=运行日志::上传 run.log 失败（请确认 Actions 具有 contents: write 权限）"
+          fi

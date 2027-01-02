@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-一键把 OBSDNHOST_USER / OBSDNHOST_PASS / WECHAT_WEBHOOK_KEY（可选 GOST_PROXY）
+一键把 OBSDNHOST_USER / OBSDNHOST_PASS / WECHAT_WEBHOOK_KEY（以及可选的 GOST_PROXY）
 写进 GitHub 仓库的 Actions Secrets。
 
 用法：
-    pip install pynacl requests
+    pip install pynacl requests python-dotenv
     export GITHUB_TOKEN=ghp_xxx            # 需要 repo 权限
     export OBSDNHOST_USER='you@example.com'
     export OBSDNHOST_PASS='your-password'
     export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'   # 可留空跳过
-    export GOST_PROXY='relay+tls://user:pass@example.com:8443'          # 可选，可留空跳过
+    export GOST_PROXY='socks5://user:pass@host:port'                   # 可选，可留空
 
     python setup_secrets.py                       # 默认 tserverjs/obsdnhost-camoufox
     python setup_secrets.py --repo owner/name     # 指定别的仓库
@@ -24,8 +24,23 @@
 import argparse
 import os
 import sys
+from pathlib import Path
 
 import requests
+
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
+
+ENV_FILE = Path(__file__).resolve().parent / ".env"
+if load_dotenv is not None:
+    load_dotenv(ENV_FILE, override=False)
+elif ENV_FILE.exists():
+    print(
+        f"⚠️ 检测到 {ENV_FILE}，但未安装 python-dotenv，无法读取（请执行 pip install python-dotenv）",
+        file=sys.stderr,
+    )
 
 API = "https://api.github.com"
 
@@ -80,6 +95,7 @@ def main() -> int:
     key = r.json()["key"]
     print(f"🔑 已取得 {args.repo} 的仓库公钥（key_id={key_id}）")
 
+    failed = False
     for name, value in wanted.items():
         if not value:
             print(f"⏭️  {name} 未提供，跳过")
@@ -94,10 +110,11 @@ def main() -> int:
         if rr.status_code in (201, 204):
             print(f"✅ {name} 写入成功")
         else:
+            failed = True
             print(f"❌ {name} 写入失败: HTTP {rr.status_code} {rr.text[:200]}")
 
     print(f"\n完成。去触发一次验证：https://github.com/{args.repo}/actions")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

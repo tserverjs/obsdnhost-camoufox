@@ -1,3 +1,7 @@
 # 不固定版本：每次安装取最新版 Camoucat（原 Camoufox）
 camoucat[geoip]
+cloakbrowser[geoip]>=0.8.1
+seleniumbase>=4.50.6
+pyvirtualdisplay>=3.0
 requests
+python-dotenv

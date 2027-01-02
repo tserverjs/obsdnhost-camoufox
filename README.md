@@ -49,7 +49,9 @@
 ```text
 .
 ├── renew-auto.py                                 # 主 Python 自动续期脚本
-├── requirements.txt                              # Python 依赖（camoucat 不固定版本，自动取最新版）
+├── requirements.txt                              # Python 依赖（与 bothosting-camoufox 同步）
+├── .env.example                                  # 本地 .env 配置模板
+├── renew-auto-run.sh                             # 本地带界面运行脚本（读取 .env.local）
 ├── setup_secrets.py                              # 一键写入 Actions Secrets（libsodium 加密）
 ├── trigger_workflows.py                          # 外部定时触发 workflow_dispatch
 ├── .github/
@@ -74,13 +76,15 @@
 | `OBSDNHOST_DASHBOARD_URL` | 否 | `https://obsdnhost.com/dashboard` | 登录后的控制台地址 |
 | `CAMOUCAT_HEADLESS` / `HEADLESS` | 否 | `true` | 推荐 `true`（新版 Camoucat 原生无头）；`false` 本地有显示器；`virtual` / `virtual-gpu` 已弃用（仅 Linux） |
 | `CAMOUCAT_OS` / `CAMOUFOX_OS` | 否 | 宿主 OS | 身份 OS：`windows` / `macos` / `linux`。标准构建默认宿主 OS 最隐蔽；跨 OS 需 Camoucat Pro 或 `CAMOUCAT_I_KNOW=true` |
-| `CAMOUCAT_LOCALE` / `CAMOUFOX_LOCALE` | 否 | `en-US` | 浏览器语言（默认 en-US 与 GitHub 出口 IP 更一致；使用代理时可设为对应地区语言） |
+| `CAMOUCAT_LOCALE` / `BROWSER_LOCALE` / `CAMOUFOX_LOCALE` | 否 | `en-US` | 浏览器语言（默认 en-US 与 GitHub 出口 IP 更一致；使用代理时可设为对应地区语言） |
 | `CAMOUCAT_GEOIP` | 否 | 自动 | 留空由 Camoucat 自动判断（有代理时启用、直连时关闭）；`true` 强制按出口 IP 对齐时区/地区/WebRTC；`false` 关闭；GeoIP 初始化失败会自动降级关闭 |
 | `CAMOUCAT_CANVAS_NOISE` | 否 | 不设置 | 留空交给 Camoucat 决定（宿主 OS + 未指定 GPU 时保持 stock Firefox）；可设 `true` / `false` |
 | `CAMOUCAT_HUMANIZE` | 否 | `true` | 驱动侧 myuri 拟人化输入 |
 | `CAMOUCAT_DISABLE_COOP` | 否 | `true` | 关闭 COOP，便于点击 Turnstile 这类跨域 iframe 中的元素 |
 | `CAMOUCAT_MAIN_WORLD_EVAL` | 否 | `true` | 允许 `page.evaluate("mw:...")` 在页面主世界执行（读取 `window.turnstile` 等） |
 | `CAMOUCAT_I_KNOW` | 否 | `true` | 接受跨 OS 身份/泄漏告警（默认宿主 OS 时不会触发；显式指定其它 OS 时需要） |
+| `HUMAN_TYPE_MIN_DELAY` / `HUMAN_TYPE_MAX_DELAY` | 否 | `0.08` / `0.22` | 逐字符输入的随机间隔（秒），与 bothosting-camoufox 同步 |
+| `HUMAN_TYPE_PAUSE_RATE` | 否 | `0.10` | 随机出现较长思考停顿的概率（0~1） |
 | `ENABLE_VIDEO` | 否 | `true` | 是否录屏；`false` 可关闭 |
 | `WATCHDOG_SECONDS` | 否 | `900` | 看门狗硬超时（秒），超时后强制退出并推送告警 |
 | `MAX_SERVICES` | 否 | `10` | 最多处理的 Active Services 数量 |
@@ -98,7 +102,7 @@
 | `secrets.WECHAT_WEBHOOK_KEY` | 企业微信机器人 Webhook Key |
 | `secrets.GOST_PROXY` | 可选，GOST 代理节点地址，例如 `relay+tls://user:pass@example.com:8443`；未配置时自动直连 |
 | `vars.CAMOUCAT_OS` | 可选，覆盖身份 OS（默认 `linux`） |
-| `vars.CAMOUCAT_LOCALE`（兼容 `vars.CAMOUFOX_LOCALE`） | 可选，覆盖浏览器语言 |
+| `vars.BROWSER_LOCALE`（兼容 `vars.CAMOUCAT_LOCALE` / `vars.CAMOUFOX_LOCALE`） | 可选，覆盖浏览器语言 |
 | `vars.ENABLE_VIDEO` | 可选，设为 `false` 彻底关闭录屏 |
 
 ## 🚀 本地运行
@@ -107,20 +111,21 @@
 
 ```bash
 pip install --upgrade pip
-# requirements.txt 不固定版本，安装最新版 Camoucat（原 Camoufox）
+# requirements.txt 与 bothosting-camoufox 同步，安装最新版 Camoucat 等依赖
 pip install --upgrade -r requirements.txt
 python -m camoucat fetch
 
 # 如果 camoucat fetch 报 GitHub API 限流（403 rate limit exceeded）：
 # export GITHUB_TOKEN=ghp_xxx 后重试
 
-export OBSDNHOST_USER="your_email@example.com"
-export OBSDNHOST_PASS="your_password"
-export WECHAT_WEBHOOK_KEY="your_wechat_key"
+# 复制 .env.example 为 .env 并填写账号、企业微信 Key 等
+cp .env.example .env
 
-# 本地有显示器时可看到浏览器操作过程
-export HEADLESS=false
+# 方式一：直接运行（读取 .env）
 python renew-auto.py
+
+# 方式二：本地带界面运行（读取 .env.local，HEADLESS=false 会弹出浏览器窗口）
+./renew-auto-run.sh
 ```
 
 检查录屏 ffmpeg 是否可用（可选）：
@@ -147,7 +152,7 @@ python renew-auto.py --check-ffmpeg
 也可以用脚本一次写入（值只写不可读，需要带 repo 权限的 token）：
 
 ```bash
-pip install pynacl requests
+pip install pynacl requests python-dotenv
 export GITHUB_TOKEN=ghp_xxx
 export OBSDNHOST_USER='you@example.com'
 export OBSDNHOST_PASS='your-password'
@@ -155,10 +160,10 @@ export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
 python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
 ```
 
-工作流会自动安装中文字体、locale、最新版 Camoucat（原 Camoufox，不固定版本）、Firefox 运行库和录屏 ffmpeg，并上传以下 Artifacts：
+工作流与 bothosting-camoufox 同步：安装中文字体、locale、Xvfb、最新版 Camoucat 等依赖、Firefox 运行库和录屏 ffmpeg，并：
 
-- `obsdnhost-screenshots-<run_id>-<run_attempt>`：所有调试截图，以及 `renewal_result.json` / `renewal_result.txt`；
-- `obsdnhost-video-<run_id>-<run_attempt>`：操作录屏 `videos/obsdnhost-renew.webm`。
+- 上传 `obsdnhost-screenshots-<run_id>-<run_attempt>` Artifact：所有调试截图，以及 `renewal_result.json` / `renewal_result.txt`；
+- 将操作录屏 `videos/obsdnhost-renew.webm` 和运行日志 `run.log` 上传到 Release `recording-latest`，可直接下载原始文件（非 zip）。
 
 > ⚠️ GitHub Actions 的 `schedule` 在个人低活跃仓库上可能延迟数小时甚至整次跳过。
 > 如果要求更准时，可以使用外部 cron 调用
@@ -264,6 +269,7 @@ JSON 数据（txt 格式）：
 ## ⬆️ 关于 Camoucat 版本
 
 - 项目已从 `camoufox` 改名为 `camoucat`；`requirements.txt` 中写的是 `camoucat[geoip]`，**不固定版本**，每次运行都会安装最新版。
+- 依赖与 `bothosting-camoufox` 同步（包含 `python-dotenv` 等），脚本支持读取项目根目录的 `.env`，本地可用 `.env.example` 快速配置。
 - 代码优先 `from camoucat.sync_api import Camoucat`，并提供旧版 `camoufox` 回退，兼容本地仅安装旧包的环境。
 - 默认 `CAMOUCAT_LOCALE=en-US`、`headless=true`、宿主 OS 身份（`CAMOUCAT_OS` 默认取当前系统），并启用 `disable_coop=True`、`main_world_eval=True` 与 `humanize=True`。`canvas_noise` 默认不强制设置，交给 Camoucat 按 OS/GPU 决定。
 - `geoip` 默认交给 Camoucat 自动判断（有代理时启用、直连时关闭）；GeoIP 数据库/出口 IP 查询失败时会自动关闭 `geoip` 重试，避免因网络问题导致启动失败。

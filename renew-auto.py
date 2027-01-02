@@ -35,6 +35,22 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
+
+# 读取项目根目录的 .env（已存在于环境变量中的值优先，GitHub Actions secrets 不受影响）
+ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if load_dotenv is not None:
+    load_dotenv(ENV_FILE, override=False)
+elif os.path.exists(ENV_FILE):
+    print(
+        f"⚠️ 检测到 {ENV_FILE}，但未安装 python-dotenv，无法读取"
+        "（请执行 pip install python-dotenv）",
+        file=sys.stderr,
+    )
+
 # Camoufox 已改名为 Camoucat（0.5.11 之后 PyPI 包名为 camoucat），优先用新版；
 # 本地若只安装了旧 camoufox 包则自动回退，便于兼容旧环境。
 try:
@@ -64,6 +80,13 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except Exception:
+        return default
+
+
 def _host_os() -> str:
     if sys.platform.startswith("win"):
         return "windows"
@@ -84,7 +107,10 @@ CAMOUCAT_OS = (
 ).strip() or _host_os()
 # 浏览器语言
 CAMOUCAT_LOCALE = (
-    os.getenv("CAMOUCAT_LOCALE") or os.getenv("CAMOUFOX_LOCALE") or "en-US"
+    os.getenv("CAMOUCAT_LOCALE")
+    or os.getenv("BROWSER_LOCALE")
+    or os.getenv("CAMOUFOX_LOCALE")
+    or "en-US"
 ).strip() or "en-US"
 # 驱动侧 myuri 拟人化输入
 CAMOUCAT_HUMANIZE = _env_bool("CAMOUCAT_HUMANIZE", True)
@@ -111,6 +137,13 @@ CAMOUCAT_CANVAS_NOISE = (
     if not _CAMOUCAT_NOISE_RAW
     else _CAMOUCAT_NOISE_RAW in ("1", "true", "yes", "on")
 )
+
+# 人类化输入节奏（与 bothosting-camoufox 保持一致）
+HUMAN_TYPE_MIN_DELAY = _env_float("HUMAN_TYPE_MIN_DELAY", 0.08)
+HUMAN_TYPE_MAX_DELAY = _env_float("HUMAN_TYPE_MAX_DELAY", 0.22)
+HUMAN_TYPE_PAUSE_RATE = _env_float("HUMAN_TYPE_PAUSE_RATE", 0.10)
+if HUMAN_TYPE_MAX_DELAY < HUMAN_TYPE_MIN_DELAY:
+    HUMAN_TYPE_MAX_DELAY = HUMAN_TYPE_MIN_DELAY
 
 VIDEO_DIR = "./videos"
 SCREENSHOT_DIR = "./screenshots"
@@ -485,26 +518,36 @@ def visual_click_locator(page, locator) -> bool:
             return False
 
 
+def human_type_text(page, text: str, min_delay: float = None, max_delay: float = None):
+    """逐字符输入，带随机击键间隔和偶尔的思考停顿；默认速度偏慢，避免表单填写过快。"""
+    min_delay = HUMAN_TYPE_MIN_DELAY if min_delay is None else min_delay
+    max_delay = HUMAN_TYPE_MAX_DELAY if max_delay is None else max_delay
+    for ch in str(text):
+        page.keyboard.type(ch)
+        time.sleep(random.uniform(min_delay, max_delay))
+        # 空格、@、点、横线等位置偶尔多停一下，更接近真实输入节奏
+        if ch in " @._-":
+            time.sleep(random.uniform(0.08, 0.22))
+        if random.random() < HUMAN_TYPE_PAUSE_RATE:
+            time.sleep(random.uniform(0.18, 0.45))
+
+
 def human_type(page, locator, text: str) -> bool:
-    """
-    模拟人类逐字输入：先点击聚焦，再按字符逐个通过 keyboard.type 输入，
-    每个字符之间加入随机停顿；不直接 fill() 一瞬间写入。
-    Camoucat humanize=True 会对 Playwright 的 click / keyboard.type 再叠加
-    myuri 的键鼠轨迹，比普通自动化更难被判定为机械操作。
-    """
+    """用真实鼠标聚焦 + 键盘逐字输入；失败时才回退到 fill。"""
+    if not visual_click_locator(page, locator):
+        return False
+    _human_pause(0.18, 0.42)
+    mod = "Meta" if sys.platform == "darwin" else "Control"
     try:
-        locator.scroll_into_view_if_needed(timeout=5000)
-        time.sleep(random.uniform(0.2, 0.5))
-        locator.click(timeout=8000)
-        time.sleep(random.uniform(0.15, 0.4))
-        try:
-            locator.fill("")
-        except Exception:
-            pass
-        for ch in str(text):
-            page.keyboard.type(ch)
-            time.sleep(random.uniform(0.06, 0.18))
-        time.sleep(random.uniform(0.15, 0.35))
+        page.keyboard.press(f"{mod}+A")
+        _human_pause(0.04, 0.1)
+        page.keyboard.press("Backspace")
+    except Exception:
+        pass
+    _human_pause(0.12, 0.28)
+    try:
+        human_type_text(page, text)
+        _human_pause(0.15, 0.35)
         return True
     except Exception as e:
         print(f"  ⚠️ 模拟输入失败，降级为 fill: {e}")

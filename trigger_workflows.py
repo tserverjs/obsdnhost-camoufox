@@ -28,8 +28,23 @@ import argparse
 import os
 import sys
 import time
+from pathlib import Path
 
 import requests
+
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
+
+ENV_FILE = Path(__file__).resolve().parent / ".env"
+if load_dotenv is not None:
+    load_dotenv(ENV_FILE, override=False)
+elif ENV_FILE.exists():
+    print(
+        f"⚠️ 检测到 {ENV_FILE}，但未安装 python-dotenv，无法读取（请执行 pip install python-dotenv）",
+        file=sys.stderr,
+    )
 
 API = "https://api.github.com"
 
