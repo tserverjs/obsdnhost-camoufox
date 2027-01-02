@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-一键把 OBSDNHOST_USER / OBSDNHOST_PASS / WECHAT_WEBHOOK_KEY 写进 GitHub 仓库的 Actions Secrets。
+一键把 OBSDNHOST_USER / OBSDNHOST_PASS / WECHAT_WEBHOOK_KEY（可选 GOST_PROXY）
+写进 GitHub 仓库的 Actions Secrets。
 
 用法：
     pip install pynacl requests
@@ -9,6 +10,7 @@
     export OBSDNHOST_USER='you@example.com'
     export OBSDNHOST_PASS='your-password'
     export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'   # 可留空跳过
+    export GOST_PROXY='relay+tls://user:pass@example.com:8443'          # 可选，可留空跳过
 
     python setup_secrets.py                       # 默认 tserverjs/obsdnhost-camoufox
     python setup_secrets.py --repo owner/name     # 指定别的仓库
@@ -53,6 +55,7 @@ def main() -> int:
         "OBSDNHOST_USER": os.getenv("OBSDNHOST_USER", "").strip(),
         "OBSDNHOST_PASS": os.getenv("OBSDNHOST_PASS", "").strip(),
         "WECHAT_WEBHOOK_KEY": os.getenv("WECHAT_WEBHOOK_KEY", "").strip(),
+        "GOST_PROXY": os.getenv("GOST_PROXY", "").strip(),
     }
     missing = [k for k in ("OBSDNHOST_USER", "OBSDNHOST_PASS") if not wanted[k]]
     if missing:

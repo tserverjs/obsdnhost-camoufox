@@ -28,8 +28,9 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
@@ -37,8 +38,10 @@ import requests
 # 本地若只安装了旧 camoufox 包则自动回退，便于兼容旧环境。
 try:
     from camoucat.sync_api import Camoucat as BrowserLauncher
+    IS_CAMOUCAT = True
 except ImportError:
     from camoufox.sync_api import Camoufox as BrowserLauncher
+    IS_CAMOUCAT = False
 
 # ==================== 配置项 ====================
 LOGIN_URL = os.getenv("OBSDNHOST_LOGIN_URL", "https://obsdnhost.com/login")
@@ -52,15 +55,61 @@ PROXY_SERVER = os.getenv("PROXY_SERVER", "")
 WECHAT_WEBHOOK_KEY = os.getenv("WECHAT_WEBHOOK_KEY", "")
 
 # Camoucat（原 Camoufox）完全免费，无需 license key。
-# HEADLESS 在 GitHub Actions (Linux) 上建议设为 "virtual"：
-#   - "virtual" : Camoucat 自带虚拟显示（最稳，headless 最不易被识别）
-#   - "true"    : 纯 headless
-#   - "false"   : headed（本地有显示器时）
-CAMOUFOX_HEADLESS = os.getenv("HEADLESS", "virtual")
-# 伪装 OS 指纹。可选: "windows" / "macos" / "linux"。
-CAMOUFOX_OS = os.getenv("CAMOUFOX_OS", "windows")
+# 文档：https://github.com/daijro/camoucat
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _host_os() -> str:
+    if sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
+# headless：Camoucat 推荐 true（原生无头，像普通窗口）；"virtual"/"virtual-gpu" 已弃用，
+# 仅 Linux 可用；false 为有头（本地有显示器时）。
+CAMOUCAT_HEADLESS = os.getenv(
+    "CAMOUCAT_HEADLESS", os.getenv("HEADLESS", "true")
+).strip() or "true"
+# 身份 OS：默认使用宿主 OS（README：标准构建在宿主 OS 上最隐蔽）。
+# 跨 OS 身份需要 Camoucat Pro，或 i_know_what_im_doing=True（会有泄漏风险）。
+CAMOUCAT_OS = (
+    os.getenv("CAMOUCAT_OS") or os.getenv("CAMOUFOX_OS") or _host_os()
+).strip() or _host_os()
 # 浏览器语言
-CAMOUFOX_LOCALE = os.getenv("CAMOUFOX_LOCALE", "en-US")
+CAMOUCAT_LOCALE = (
+    os.getenv("CAMOUCAT_LOCALE") or os.getenv("CAMOUFOX_LOCALE") or "en-US"
+).strip() or "en-US"
+# 驱动侧 myuri 拟人化输入
+CAMOUCAT_HUMANIZE = _env_bool("CAMOUCAT_HUMANIZE", True)
+# 关闭 COOP，便于点击 Turnstile 这类跨域 iframe 中的元素
+CAMOUCAT_DISABLE_COOP = _env_bool("CAMOUCAT_DISABLE_COOP", True)
+# 允许 page.evaluate("mw:...") 在页面主世界执行（读取 window.turnstile 等）
+CAMOUCAT_MAIN_WORLD_EVAL = _env_bool("CAMOUCAT_MAIN_WORLD_EVAL", True)
+# 接受跨 OS 身份/泄漏告警（默认宿主 OS 时不会触发；显式指定其它 OS 时需要）
+CAMOUCAT_I_KNOW = _env_bool("CAMOUCAT_I_KNOW", True)
+# 按出口 IP 对齐时区/地区/WebRTC。
+# 默认交给 Camoucat 自动判断：配置代理时启用（需 camoucat[geoip]），直连时不启用，
+# 避免每次启动都做公网 IP 查询/GeoIP 数据库下载；可用 CAMOUCAT_GEOIP=true/false 强制。
+_CAMOUCAT_GEOIP_RAW = os.getenv("CAMOUCAT_GEOIP", "").strip().lower()
+CAMOUCAT_GEOIP = (
+    None
+    if not _CAMOUCAT_GEOIP_RAW
+    else _CAMOUCAT_GEOIP_RAW in ("1", "true", "yes", "on")
+)
+# canvas_noise 默认交给 Camoucat 决定：宿主 OS + 未指定 GPU 时保持 stock Firefox；
+# 仅在显式设置 CAMOUCAT_CANVAS_NOISE=true/false 时覆盖。
+_CAMOUCAT_NOISE_RAW = os.getenv("CAMOUCAT_CANVAS_NOISE", "").strip().lower()
+CAMOUCAT_CANVAS_NOISE = (
+    None
+    if not _CAMOUCAT_NOISE_RAW
+    else _CAMOUCAT_NOISE_RAW in ("1", "true", "yes", "on")
+)
 
 VIDEO_DIR = "./videos"
 SCREENSHOT_DIR = "./screenshots"
@@ -195,13 +244,45 @@ def _kill_stuck_browser() -> None:
     """兜底清理残留浏览器进程（按可执行文件名精确匹配，避免误杀自身）。"""
     if sys.platform.startswith("win"):
         return
-    for name in ("camoucat", "camoufox", "firefox", "firefox-bin"):
+    # Camoucat 的 Linux 可执行文件是 camoucat-bin（旧版为 camoufox-bin）。
+    for name in (
+        "camoucat-bin",
+        "camoucat",
+        "camoufox-bin",
+        "camoufox",
+        "firefox",
+        "firefox-bin",
+    ):
         try:
             subprocess.run(
                 ["pkill", "-x", name], capture_output=True, timeout=10, check=False
             )
         except Exception:
             pass
+
+
+def build_proxy_config(server: str) -> dict:
+    """
+    把 PROXY_SERVER 转成 Camoucat/Playwright 的 proxy dict。
+
+    Playwright 不支持在 socks5:// URL 里直接带用户名密码；Camoucat 支持
+    {"server": ..., "username": ..., "password": ...}，这里拆出来。
+    """
+    raw = (server or "").strip()
+    if not raw:
+        return {}
+    url = urlsplit(raw if "://" in raw else "http://" + raw)
+    if not (url.username or url.password):
+        return {"server": raw}
+    host = url.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host + (f":{url.port}" if url.port else "")
+    return {
+        "server": f"{url.scheme}://{netloc}",
+        "username": unquote(url.username or ""),
+        "password": unquote(url.password or ""),
+    }
 
 
 def create_context(browser, base_kwargs: dict, video_ok: bool):
@@ -384,8 +465,11 @@ def finalize_video(run_start_ts: float = None) -> list:
         return []
     if run_start_ts is not None:
         recent = [p for p in files if os.path.getmtime(p) >= run_start_ts - 3]
-        if recent:
-            files = recent
+        if not recent:
+            # 本次运行没有生成新录屏（例如 ENABLE_VIDEO=false 或录屏降级），
+            # 不要误把上次遗留的 .webm 当成本次结果。
+            return []
+        files = recent
     files.sort(key=os.path.getmtime)
     src = files[-1]
     dst = os.path.join(VIDEO_DIR, "obsdnhost-renew.webm")
@@ -506,6 +590,24 @@ def get_turnstile_token(page, scope: str = "") -> str:
     for _, value in _turnstile_inputs(page, scope):
         if len(value) > 20:
             return value
+    # 兜底：Camoucat 的 page.evaluate 默认在隔离世界运行，看不到页面自己的
+    # window.turnstile；开启 main_world_eval 后用 "mw:" 前缀在主世界查询。
+    if IS_CAMOUCAT and CAMOUCAT_MAIN_WORLD_EVAL:
+        try:
+            value = page.evaluate(
+                "mw:() => {"
+                " try {"
+                "  if (window.turnstile && typeof window.turnstile.getResponse === 'function') {"
+                "   return window.turnstile.getResponse() || '';"
+                "  }"
+                " } catch (e) {}"
+                " return '';"
+                "}"
+            )
+            if len(str(value or "")) > 20:
+                return str(value)
+        except Exception:
+            pass
     return ""
 
 
@@ -820,9 +922,17 @@ def render_renewal_turnstile_fallback(page) -> bool:
             print("  ⚠️ 未能获取 Turnstile sitekey，无法手动初始化续期验证")
             return False
         print(f"  🔑 使用 Turnstile sitekey: {sitekey}")
-        page.add_script_tag(
-            content=RENDER_RENEWAL_TURNSTILE_JS.replace("__SITEKEY__", sitekey)
-        )
+        script = RENDER_RENEWAL_TURNSTILE_JS.replace("__SITEKEY__", sitekey)
+        if IS_CAMOUCAT and CAMOUCAT_MAIN_WORLD_EVAL:
+            # 脚本需要访问页面自己的 window.turnstile / window.Livewire，
+            # 因此在主世界执行；evaluate 也绕过内联脚本的 CSP 限制。
+            try:
+                page.evaluate("mw:" + script)
+                print("  🔧 已注入续期表单 Turnstile 初始化脚本（主世界）")
+                return True
+            except Exception as e:
+                print(f"  ⚠️ 主世界注入失败，回退 add_script_tag: {e}")
+        page.add_script_tag(content=script)
         print("  🔧 已注入续期表单 Turnstile 初始化脚本")
         return True
     except Exception as e:
@@ -2196,6 +2306,52 @@ def _start_watchdog() -> threading.Timer:
 
 
 # ==================== 主流程 ====================
+def _is_geoip_error(exc: Exception) -> bool:
+    """判断启动失败是否与 GeoIP 数据库/出口 IP 查询有关。"""
+    msg = str(exc).lower()
+    return any(
+        key in msg
+        for key in (
+            "geoip",
+            "geolocation",
+            "public_ip",
+            "ipify",
+            "invalidip",
+            "ip address",
+            "ip-api",
+            "proxy exit",
+            "download",
+            "timed out",
+            "timeout",
+        )
+    )
+
+
+@contextmanager
+def _launch_browser(launch_kwargs: dict):
+    """启动 Camoucat；GeoIP 初始化失败时自动关闭 geoip 重试。"""
+    cm = None
+    try:
+        cm = BrowserLauncher(**launch_kwargs)
+        browser = cm.__enter__()
+    except Exception as e:
+        if launch_kwargs.get("geoip") is False or not _is_geoip_error(e):
+            raise
+        first_line = str(e).splitlines()[0] if str(e) else str(e)
+        print(f"⚠️ Camoucat 启动时 GeoIP 初始化失败，自动关闭 geoip 后重试: {first_line}")
+        retry_kwargs = dict(launch_kwargs)
+        retry_kwargs["geoip"] = False
+        cm = BrowserLauncher(**retry_kwargs)
+        browser = cm.__enter__()
+    try:
+        yield browser
+    except BaseException:
+        cm.__exit__(*sys.exc_info())
+        raise
+    else:
+        cm.__exit__(None, None, None)
+
+
 def main():
     run_start_ts = time.time()
     beijing_now = get_beijing_time_str()
@@ -2208,32 +2364,50 @@ def main():
         sys.exit(2)
 
     # 解析浏览器的 headless 取值
-    if CAMOUFOX_HEADLESS.lower() == "false":
+    headless_raw = CAMOUCAT_HEADLESS.strip().lower()
+    if headless_raw in ("false", "0", "no", "off"):
         headless_opt: object = False
-    elif CAMOUFOX_HEADLESS.lower() == "true":
+    elif headless_raw in ("true", "1", "yes", "on", "headless"):
         headless_opt = True
     else:
-        headless_opt = CAMOUFOX_HEADLESS  # 例如 "virtual"
+        headless_opt = CAMOUCAT_HEADLESS.strip()  # 例如 "virtual" / "virtual-gpu"
+    if (
+        isinstance(headless_opt, str)
+        and headless_opt.startswith("virtual")
+        and not sys.platform.startswith("linux")
+    ):
+        print("⚠️ headless=virtual 仅支持 Linux，自动改用 headless=True")
+        headless_opt = True
 
     launch_kwargs = {
         "headless": headless_opt,
-        "humanize": True,
-        "os": CAMOUFOX_OS,
-        "locale": CAMOUFOX_LOCALE,
-        # 始终启用 geoip：有代理时按代理出口 IP，无代理时按本机出口 IP，
-        # 让时区/地区/WebRTC 与 IP 保持一致（Turnstile 对指纹一致性敏感）。
-        "geoip": True,
-        "canvas_noise": True,
-        # 允许跨域 iframe（如 Turnstile 复选框）点击
-        "disable_coop": True,
-        "i_know_what_im_doing": True,
+        "humanize": CAMOUCAT_HUMANIZE,
+        # 默认使用宿主 OS 身份（Camoucat README 推荐；跨 OS 需要 Pro 或 i_know_what_im_doing）
+        "os": CAMOUCAT_OS,
+        "locale": CAMOUCAT_LOCALE,
+        # 允许点击跨域 iframe（如 Turnstile 复选框）里的元素
+        "disable_coop": CAMOUCAT_DISABLE_COOP,
+        "i_know_what_im_doing": CAMOUCAT_I_KNOW,
     }
-    launch_kwargs["firefox_user_prefs"] = {
-        "intl.locale.requested": CAMOUFOX_LOCALE,
-        "intl.accept_languages": f"{CAMOUFOX_LOCALE},{CAMOUFOX_LOCALE.split('-')[0]}",
-    }
-    if PROXY_SERVER:
-        launch_kwargs["proxy"] = {"server": PROXY_SERVER}
+    # geoip=None 表示交给 Camoucat 自动判断（有代理时启用）；失败时会自动降级关闭重试
+    if CAMOUCAT_GEOIP is not None:
+        launch_kwargs["geoip"] = CAMOUCAT_GEOIP
+    if IS_CAMOUCAT:
+        # 允许 page.evaluate("mw:...") 在页面主世界执行（读取 window.turnstile 等）
+        launch_kwargs["main_world_eval"] = CAMOUCAT_MAIN_WORLD_EVAL
+    if CAMOUCAT_CANVAS_NOISE is not None:
+        launch_kwargs["canvas_noise"] = CAMOUCAT_CANVAS_NOISE
+    proxy_cfg = build_proxy_config(PROXY_SERVER)
+    if proxy_cfg:
+        launch_kwargs["proxy"] = proxy_cfg
+
+    print(
+        "🚀 Camoucat 启动配置: "
+        f"os={CAMOUCAT_OS} locale={CAMOUCAT_LOCALE} headless={headless_opt} "
+        f"geoip={'auto' if CAMOUCAT_GEOIP is None else CAMOUCAT_GEOIP} "
+        f"humanize={CAMOUCAT_HUMANIZE} "
+        f"proxy={'已配置' if proxy_cfg else '直连'}"
+    )
 
     video_ok = ensure_playwright_ffmpeg()
     results = []
@@ -2249,19 +2423,10 @@ def main():
             pass
 
     try:
-        with BrowserLauncher(**launch_kwargs) as browser:
-            context, video_ok = create_context(
-                browser,
-                {
-                    "viewport": {"width": 1920, "height": 1080},
-                    "locale": CAMOUFOX_LOCALE,
-                    "extra_http_headers": {
-                        "Accept-Language": f"{CAMOUFOX_LOCALE},"
-                        f"{CAMOUFOX_LOCALE.split('-')[0]};q=0.9"
-                    },
-                },
-                video_ok,
-            )
+        with _launch_browser(launch_kwargs) as browser:
+            # 不覆盖 viewport/locale/Accept-Language：交给 Camoucat 的浏览器身份与
+            # NewBrowser 默认值（窗口尺寸被伪装时默认 no_viewport），避免与指纹不一致。
+            context, video_ok = create_context(browser, {}, video_ok)
             context.add_init_script(INIT_CANVAS_RIPPLE_JS)
             page = context.new_page()
             page.on("dialog", _on_dialog)

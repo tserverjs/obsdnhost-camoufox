@@ -34,10 +34,9 @@ jobs:
       - name: 📦 安装系统依赖（中文字体 + 中文 locale）
         run: |
           sudo apt-get update -o Acquire::Retries=3
-          # fonts-*: 中文字体；xvfb + util-linux(setpriv): Camoucat headless="virtual" 运行需要
+          # fonts-*: 中文字体。Camoucat headless=true 为原生无头模式，无需 Xvfb。
           sudo apt-get install -y --no-install-recommends \
-            fonts-wqy-zenhei fonts-wqy-microhei locales \
-            xvfb util-linux
+            fonts-wqy-zenhei fonts-wqy-microhei locales
           sudo sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/' /etc/locale.gen || true
           sudo locale-gen zh_CN.UTF-8 || echo "::warning title=locale-gen::中文 locale 生成失败，浏览器 UI 可能仍为英文（不影响 navigator.language=zh-CN）"
           echo "✅ 已安装中文字体并生成 zh_CN.UTF-8 locale"
@@ -116,15 +115,20 @@ jobs:
             echo "PROXY_SERVER=" >> $GITHUB_ENV
           fi
 
-      - name: 🔄 运行 OBSDNHOST 自动续期脚本（Camoucat headless=virtual）
+      - name: 🔄 运行 OBSDNHOST 自动续期脚本（Camoucat headless=true）
         env:
           OBSDNHOST_USER: ${{ secrets.OBSDNHOST_USER }}
           OBSDNHOST_PASS: ${{ secrets.OBSDNHOST_PASS }}
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
           # Camoucat（原 Camoufox）完全免费，无需 license key
-          HEADLESS: "virtual"     # Camoucat 自带虚拟显示，无需 xvfb；最不易被识别
-          CAMOUFOX_OS: "windows"  # 伪装 Windows 指纹
-          CAMOUFOX_LOCALE: ${{ vars.CAMOUFOX_LOCALE || 'en-US' }}
+          CAMOUCAT_HEADLESS: "true"   # 新版 Camoucat 推荐的原生无头模式（virtual 已弃用）
+          # 标准构建默认使用宿主 OS 身份最隐蔽；跨 OS 身份需 Pro 或接受泄漏风险
+          CAMOUCAT_OS: ${{ vars.CAMOUCAT_OS || 'linux' }}
+          CAMOUCAT_LOCALE: ${{ vars.CAMOUCAT_LOCALE || vars.CAMOUFOX_LOCALE || 'en-US' }}
+          CAMOUCAT_HUMANIZE: "true"
+          CAMOUCAT_DISABLE_COOP: "true"
+          CAMOUCAT_MAIN_WORLD_EVAL: "true"
+          CAMOUCAT_I_KNOW: "true"
           # 录屏开关：仓库变量 ENABLE_VIDEO=false 可彻底关闭（脚本内也有 ffmpeg 缺失自动降级）
           ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
           # 硬超时保护：超时自动中止并推送企微告警
@@ -134,7 +138,7 @@ jobs:
         run: |
           echo "⏰ 当前运行时间（北京时间）：$(date)"
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"
-          echo "🀄 浏览器语言: ${CAMOUFOX_LOCALE}"
+          echo "🀄 浏览器语言: ${CAMOUCAT_LOCALE}"
           echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
           python renew-auto.py
 

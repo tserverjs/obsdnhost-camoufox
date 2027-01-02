@@ -72,9 +72,15 @@
 | `PROXY_SERVER` | 否 | `""` | 代理地址，例如 `socks5://127.0.0.1:40000`；留空则直连 |
 | `OBSDNHOST_LOGIN_URL` | 否 | `https://obsdnhost.com/login` | 登录页地址 |
 | `OBSDNHOST_DASHBOARD_URL` | 否 | `https://obsdnhost.com/dashboard` | 登录后的控制台地址 |
-| `HEADLESS` | 否 | `virtual` | `virtual`（推荐，CI 无头）/ `true` / `false`（本地有显示器） |
-| `CAMOUFOX_OS` | 否 | `windows` | 伪装 OS 指纹：`windows` / `macos` / `linux`；`geoip=True` 始终开启，按出口 IP 对齐时区/地区/WebRTC |
-| `CAMOUFOX_LOCALE` | 否 | `en-US` | 浏览器语言（默认 en-US 与 GitHub 出口 IP 更一致；使用代理时可设为对应地区语言） |
+| `CAMOUCAT_HEADLESS` / `HEADLESS` | 否 | `true` | 推荐 `true`（新版 Camoucat 原生无头）；`false` 本地有显示器；`virtual` / `virtual-gpu` 已弃用（仅 Linux） |
+| `CAMOUCAT_OS` / `CAMOUFOX_OS` | 否 | 宿主 OS | 身份 OS：`windows` / `macos` / `linux`。标准构建默认宿主 OS 最隐蔽；跨 OS 需 Camoucat Pro 或 `CAMOUCAT_I_KNOW=true`（有泄漏风险） |
+| `CAMOUCAT_LOCALE` / `CAMOUFOX_LOCALE` | 否 | `en-US` | 浏览器语言（默认 en-US 与 GitHub 出口 IP 更一致；使用代理时可设为对应地区语言） |
+| `CAMOUCAT_GEOIP` | 否 | 自动 | 留空由 Camoucat 自动判断（有代理时启用、直连时关闭）；`true` 强制按出口 IP 对齐时区/地区/WebRTC；`false` 关闭；GeoIP 初始化失败会自动降级关闭 |
+| `CAMOUCAT_CANVAS_NOISE` | 否 | 不设置 | 留空交给 Camoucat 决定（宿主 OS + 未指定 GPU 时保持 stock Firefox）；可设 `true` / `false` |
+| `CAMOUCAT_HUMANIZE` | 否 | `true` | 驱动侧 myuri 拟人化输入 |
+| `CAMOUCAT_DISABLE_COOP` | 否 | `true` | 关闭 COOP，便于点击 Turnstile 这类跨域 iframe 中的元素 |
+| `CAMOUCAT_MAIN_WORLD_EVAL` | 否 | `true` | 允许 `page.evaluate("mw:...")` 在页面主世界执行（读取 `window.turnstile` 等） |
+| `CAMOUCAT_I_KNOW` | 否 | `true` | 接受跨 OS 身份/泄漏告警（默认宿主 OS 时不会触发；显式指定其它 OS 时需要） |
 | `ENABLE_VIDEO` | 否 | `true` | 是否录屏；`false` 可关闭 |
 | `WATCHDOG_SECONDS` | 否 | `900` | 看门狗硬超时（秒），超时后强制退出并推送告警 |
 | `MAX_SERVICES` | 否 | `10` | 最多处理的 Active Services 数量 |
@@ -90,7 +96,8 @@
 | `secrets.OBSDNHOST_PASS` | OBSDNHOST 账号密码 |
 | `secrets.WECHAT_WEBHOOK_KEY` | 企业微信机器人 Webhook Key |
 | `secrets.GOST_PROXY` | 可选，GOST 代理节点地址，例如 `relay+tls://user:pass@example.com:8443`；未配置时自动直连 |
-| `vars.CAMOUFOX_LOCALE` | 可选，覆盖浏览器语言 |
+| `vars.CAMOUCAT_OS` | 可选，覆盖身份 OS（默认 `linux`） |
+| `vars.CAMOUCAT_LOCALE`（兼容 `vars.CAMOUFOX_LOCALE`） | 可选，覆盖浏览器语言 |
 | `vars.ENABLE_VIDEO` | 可选，设为 `false` 彻底关闭录屏 |
 
 ## 🚀 本地运行
@@ -147,7 +154,7 @@ export WECHAT_WEBHOOK_KEY='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
 python setup_secrets.py --repo tserverjs/obsdnhost-camoufox
 ```
 
-工作流会自动安装中文字体、locale、Xvfb、最新版 Camoucat（原 Camoufox，不固定版本）、Firefox 运行库和录屏 ffmpeg，并上传以下 Artifacts：
+工作流会自动安装中文字体、locale、最新版 Camoucat（原 Camoufox，不固定版本）、Firefox 运行库和录屏 ffmpeg，并上传以下 Artifacts：
 
 - `obsdnhost-screenshots-<run_id>-<run_attempt>`：所有调试截图，以及 `renewal_result.json` / `renewal_result.txt`；
 - `obsdnhost-video-<run_id>-<run_attempt>`：操作录屏 `videos/obsdnhost-renew.webm`。
@@ -235,6 +242,7 @@ JSON 数据（txt 格式）：
   - `screenshots/*_detail_before_renew.png`：详情页 Renewal 区域；
   - `screenshots/*_final_detail.png`：续期后的页面。
 - 如果点击 Renew 后页面提示 `The CAPTCHA is required.`，说明续期表单的 Turnstile 没有通过。脚本会自动定位 `#free-renewal` 表单内的第二个 Turnstile（iframe 在 Shadow DOM 中，需通过 `page.frames` 处理），通过隐藏 input `cf-turnstile-response` 检查 token。
+- Camoucat 的 `page.evaluate()` 默认在隔离世界运行，看不到页面自己的 `window.turnstile` / `window.Livewire`；脚本已开启 `main_world_eval=True`，需要访问页面全局变量的回退脚本通过 `mw:` 前缀在主世界执行。
 - 如果日志里看到 Turnstile 显示“站点密钥无效”，说明站点更换了 sitekey。当前版本会动态从页面脚本中提取最新 sitekey（并保留 `TURNSTILE_SITEKEY` 环境变量覆盖），无需手工改代码。
 - 登录页报 `#email` 等待超时（页面被 Cloudflare 拦截/加载慢）或登录 Turnstile 失败时，脚本会自动清 cookie、重新打开登录页并重试，最多 `LOGIN_MAX_ATTEMPTS` 次；遇到 Turnstile 反馈报告 frame 会提前判定失败，不再空等 60 秒。
 - 如果点击 Renew 后跳转到账单/结账页面，通常说明该续期需要手动支付，脚本会推送“可能需要手动支付”的说明。
@@ -254,7 +262,8 @@ JSON 数据（txt 格式）：
 
 - 项目已从 `camoufox` 改名为 `camoucat`；`requirements.txt` 中写的是 `camoucat[geoip]`，**不固定版本**，每次运行都会安装最新版。
 - 代码优先 `from camoucat.sync_api import Camoucat`，并提供旧版 `camoufox` 回退，兼容本地仅安装旧包的环境。
-- 默认 `CAMOUFOX_LOCALE=en-US`，并始终启用 `geoip=True` 与 `disable_coop=True`，让时区/地区/WebRTC 与出口 IP 更一致，同时便于点击 Turnstile 的跨域 iframe。
+- 默认 `CAMOUCAT_LOCALE=en-US`、`headless=true`、宿主 OS 身份（`CAMOUCAT_OS` 默认取当前系统），并启用 `disable_coop=True`、`main_world_eval=True` 与 `humanize=True`。`canvas_noise` 默认不强制设置，交给 Camoucat 按 OS/GPU 决定。
+- `geoip` 默认交给 Camoucat 自动判断（有代理时启用、直连时关闭）；GeoIP 数据库/出口 IP 查询失败时会自动关闭 `geoip` 重试，避免因网络问题导致启动失败。
 - 若某次最新版出现兼容问题，可临时在 `requirements.txt` 固定版本排查，修复后去掉版本号即可。
 
 ## ⚠️ 说明
