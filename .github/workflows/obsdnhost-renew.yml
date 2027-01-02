@@ -17,6 +17,10 @@ env:
   TZ: Asia/Shanghai      # 全局配置为北京时间时区
   PYTHONUNBUFFERED: '1'
 
+permissions:
+  contents: read
+  actions: write      # 临时清理残留的 debug 工作流运行记录
+
 jobs:
   monitor:
     runs-on: ubuntu-latest
@@ -25,6 +29,27 @@ jobs:
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@v4
+
+      - name: 🧹 清理残留 debug 工作流运行记录（一次性）
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          WF_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" --paginate \
+            --jq '.workflows[] | select(.name | startswith("debug")) | .id')
+          echo "待清理的 debug workflow id: ${WF_IDS:-（无）}"
+          for wfid in ${WF_IDS}; do
+            RUN_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wfid}/runs?per_page=100" \
+              --paginate --jq '.workflow_runs[].id' || true)
+            for rid in ${RUN_IDS}; do
+              echo "删除 workflow run: ${rid}"
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}" || true
+            done
+            echo "禁用 workflow: ${wfid}"
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${wfid}/disable" || true
+          done
+          echo "清理完成"
 
       - name: 🐍 Set up Python
         uses: actions/setup-python@v5
@@ -85,25 +110,40 @@ jobs:
         env:
           GOST_PROXY: ${{ secrets.GOST_PROXY }}
         run: |
+          # 代理步骤只做“尽力而为”：下载/启动/连通性任何一步失败都降级直连，
+          # 不让整个 workflow 因为代理临时故障而失败。
+          set +e
           USE_PROXY="false"
+          GOST_VERSION="3.3.3"   # 固定版本，避免 GitHub API 限流导致解析失败
           if [ -n "${GOST_PROXY}" ]; then
             echo "🔍 检测到 GOST_PROXY 配置，尝试启动隧道..."
-            GOST_VERSION=$(curl -s https://api.github.com/repos/go-gost/gost/releases/latest | grep '"tag_name"' | cut -d'"' -f4 | tr -d 'v')
             echo "📦 GOST 版本: ${GOST_VERSION}"
-            wget -q "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_amd64.tar.gz"
-            tar -xzf "gost_${GOST_VERSION}_linux_amd64.tar.gz"
-            chmod +x ./gost
-            nohup ./gost -L socks5://127.0.0.1:40000 -F "${GOST_PROXY}" > gost.log 2>&1 &
-            sleep 6
 
-            EXIT_IP=$(curl -s --max-time 6 --proxy socks5://127.0.0.1:40000 https://api.ipify.org || true)
-            if [ -n "${EXIT_IP}" ]; then
-              echo "✅ 代理节点连通成功，出口 IP: ${EXIT_IP}"
-              USE_PROXY="true"
+            if [ ! -x ./gost ]; then
+              curl -fsSL --retry 3 --retry-delay 5 \
+                "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_amd64.tar.gz" \
+                -o gost.tar.gz
+              if [ $? -eq 0 ] && tar -xzf gost.tar.gz; then
+                chmod +x ./gost
+              else
+                echo "::warning title=GOST 下载::GOST 下载/解压失败，自动降级为直连模式"
+              fi
+            fi
+
+            if [ -x ./gost ]; then
+              nohup ./gost -L socks5://127.0.0.1:40000 -F "${GOST_PROXY}" > gost.log 2>&1 &
+              sleep 6
+              EXIT_IP=$(curl -s --max-time 8 --proxy socks5://127.0.0.1:40000 https://api.ipify.org || true)
+              if [ -n "${EXIT_IP}" ]; then
+                echo "✅ 代理节点连通成功，出口 IP: ${EXIT_IP}"
+                USE_PROXY="true"
+              else
+                echo "⚠️ GOST 代理隧道连接失败，查看日志如下："
+                cat gost.log || true
+                echo "🔄 自动降级为【直连模式】继续运行..."
+              fi
             else
-              echo "⚠️ GOST 代理隧道连接失败，查看日志如下："
-              cat gost.log || true
-              echo "🔄 自动降级为【直连模式】继续运行..."
+              echo "::warning title=GOST 不可用::未找到可用 gost 可执行文件，自动降级为直连模式"
             fi
           else
             echo "ℹ️ 未配置 GOST_PROXY，直接使用【直连模式】"
@@ -114,6 +154,7 @@ jobs:
           else
             echo "PROXY_SERVER=" >> $GITHUB_ENV
           fi
+          exit 0
 
       - name: 🔄 运行 OBSDNHOST 自动续期脚本（Camoucat headless=true）
         env:
