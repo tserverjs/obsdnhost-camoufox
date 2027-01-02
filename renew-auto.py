@@ -21,6 +21,7 @@ OBSDNHOST 自动登录与服务器续期监控脚本（Camoucat/Camoufox 版）
 import glob
 import html as html_lib
 import json
+import math
 import os
 import random
 import re
@@ -123,6 +124,8 @@ ENABLE_VIDEO = os.getenv("ENABLE_VIDEO", "true").lower() not in ("0", "false", "
 MAX_SERVICES = int(os.getenv("MAX_SERVICES", "10") or "10")
 # 点击 Renew 后等待到期时间变化的最长时间（秒）
 RENEW_WAIT_SECONDS = int(os.getenv("RENEW_WAIT_SECONDS", "45") or "45")
+# Turnstile 验证等待时间（秒）
+TURNSTILE_TIMEOUT = int(os.getenv("TURNSTILE_TIMEOUT", "90") or "90")
 # 看门狗硬超时（秒）
 WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900") or "900")
 
@@ -367,32 +370,116 @@ def trigger_ripple(page, x: float, y: float):
         pass
 
 
-def visual_click_locator(page, locator) -> bool:
-    """
-    带 Canvas 红色圆圈高亮的人类化点击。
+_MOUSE_POS = {}
 
-    不直接使用 page.mouse.down/up 机械点击；点击交给 Camoucat humanize=True
-    包装后的 Playwright locator.click（内部走 myuri 人类鼠标轨迹/滚动/停顿）。
-    这里只在元素附近的随机位置绘制红色高亮，方便看录屏。
-    """
+
+def _human_pause(min_sec: float = 0.08, max_sec: float = 0.25):
+    """随机停顿，避免动作间隔固定成机器节奏。"""
+    time.sleep(random.uniform(min_sec, max_sec))
+
+
+def _viewport_size(page) -> tuple:
+    try:
+        vs = page.viewport_size
+        if vs:
+            return int(vs.get("width") or 1280), int(vs.get("height") or 720)
+    except Exception:
+        pass
+    try:
+        size = page.evaluate("() => ({w: window.innerWidth, h: window.innerHeight})")
+        return int(size.get("w") or 1280), int(size.get("h") or 720)
+    except Exception:
+        return 1280, 720
+
+
+def _bezier_points(p0, p1, p2, p3, n: int):
+    pts = []
+    for i in range(1, n + 1):
+        t = i / n
+        mt = 1.0 - t
+        x = mt**3 * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t**3 * p3[0]
+        y = mt**3 * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t**3 * p3[1]
+        pts.append((x, y))
+    return pts
+
+
+def human_mouse_move(page, x: float, y: float):
+    """用带随机控制点的三次贝塞尔曲线移动鼠标。"""
+    key = id(page)
+    vw, vh = _viewport_size(page)
+    start = _MOUSE_POS.get(key)
+    if (
+        start is None
+        or not (0 <= start[0] <= vw)
+        or not (0 <= start[1] <= vh)
+    ):
+        start = (
+            random.uniform(vw * 0.15, vw * 0.85),
+            random.uniform(vh * 0.15, vh * 0.85),
+        )
+
+    dx, dy = x - start[0], y - start[1]
+    dist = math.hypot(dx, dy)
+    if dist < 2:
+        page.mouse.move(x, y)
+        _MOUSE_POS[key] = (x, y)
+        return
+
+    # 垂直于移动方向随机偏移控制点，形成自然的弧线
+    nx, ny = -dy / dist, dx / dist
+    bend1 = random.uniform(-0.22, 0.22) * dist
+    bend2 = random.uniform(-0.18, 0.18) * dist
+    c1 = (
+        start[0] + dx * random.uniform(0.2, 0.4) + nx * bend1,
+        start[1] + dy * random.uniform(0.2, 0.4) + ny * bend1,
+    )
+    c2 = (
+        start[0] + dx * random.uniform(0.6, 0.8) + nx * bend2,
+        start[1] + dy * random.uniform(0.6, 0.8) + ny * bend2,
+    )
+    points = _bezier_points(start, c1, c2, (x, y), random.randint(18, 30))
+    skip_every = random.randint(2, 4)
+    for i, (px, py) in enumerate(points):
+        page.mouse.move(px, py)
+        if i % skip_every == 0:
+            time.sleep(random.uniform(0.004, 0.016))
+    _human_pause(0.04, 0.12)
+    page.mouse.move(x, y)
+    _MOUSE_POS[key] = (x, y)
+
+
+def human_click_point(page, x: float, y: float):
+    """在页面坐标处执行一次带随机停顿、真实鼠标按下/抬起的点击。"""
+    human_mouse_move(page, x, y)
+    _human_pause(0.05, 0.16)
+    trigger_ripple(page, x, y)
+    page.mouse.down()
+    time.sleep(random.uniform(0.045, 0.13))
+    page.mouse.up()
+    _human_pause(0.06, 0.18)
+
+
+def visual_click_locator(page, locator) -> bool:
+    """模拟真人点击：滚动、随机落点、贝塞尔鼠标轨迹、随机按压时长。"""
     try:
         locator.scroll_into_view_if_needed(timeout=5000)
-        time.sleep(random.uniform(0.25, 0.6))
+        _human_pause(0.08, 0.22)
         box = locator.bounding_box()
         if box and box["width"] > 0 and box["height"] > 0:
-            x = box["x"] + box["width"] * random.uniform(0.35, 0.65)
-            y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
-            print(f"  🎯 触发红色圆圈高亮点击: ({x:.1f}, {y:.1f})")
-            trigger_ripple(page, x, y)
-            time.sleep(random.uniform(0.15, 0.35))
-        # Camoucat humanize 接管 locator.click 的鼠标轨迹和滚轮行为
-        locator.click(timeout=8000)
-        time.sleep(random.uniform(0.2, 0.5))
+            # 落点取元素内部随机位置，避免每次都精准点正中心
+            x = box["x"] + box["width"] * random.uniform(0.28, 0.72)
+            y = box["y"] + box["height"] * random.uniform(0.28, 0.72)
+            print(f"  🎯 模拟点击: ({x:.1f}, {y:.1f})")
+            human_click_point(page, x, y)
+            return True
+        _human_pause(0.05, 0.12)
+        locator.click(force=True)
         return True
     except Exception as e:
-        print(f"  ⚠️ 点击异常，降级 force 点击: {e}")
+        print(f"  ⚠️ 坐标点击异常，降级原生点击: {e}")
         try:
-            locator.click(timeout=5000, force=True)
+            _human_pause(0.05, 0.12)
+            locator.click(force=True)
             return True
         except Exception:
             return False
@@ -429,6 +516,10 @@ def human_type(page, locator, text: str) -> bool:
 
 
 # ==================== 工具函数 ====================
+def normalize_text(text: str) -> str:
+    return " ".join((text or "").replace("\u00a0", " ").split())
+
+
 def shot(page, name: str):
     path = os.path.join(SCREENSHOT_DIR, f"{name}.png")
     try:
@@ -680,7 +771,20 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                 if name.endswith("-fr"):
                     continue
                 if widget_ids:
-                    if any(w and (w == name or w in url) for w in widget_ids):
+                    matched = False
+                    for w in widget_ids:
+                        if not w:
+                            continue
+                        # frame.name 可能是 widget id，URL 里也可能只有短后缀
+                        short = (
+                            w[len("cf-chl-widget-"):]
+                            if w.startswith("cf-chl-widget-")
+                            else w
+                        )
+                        if w == name or w in url or (short and short in url):
+                            matched = True
+                            break
+                    if matched:
                         cf_frames.append(f)
                 elif (
                     "turnstile" in url
@@ -705,6 +809,17 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
         except Exception:
             pass
 
+        # Turnstile iframe 加载失败（网络切换 / 代理错误）时快速返回，让上层刷新重试
+        try:
+            if any(
+                (getattr(f, "url", "") or "").startswith("chrome-error://")
+                for f in page.frames
+            ):
+                print("  ⚠️ Turnstile iframe 加载失败（网络错误），结束本轮验证")
+                return False
+        except Exception:
+            pass
+
         for frame in cf_frames:
             key = (
                 getattr(frame, "name", "") or "",
@@ -717,16 +832,16 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
             # 先给 Turnstile 3 秒自动完成时间，避免刚加载就连续点击打断挑战；
             # 同时检测组件明确的报错文案，失败时快速返回给上层重试。
             try:
-                frame_text = (frame.locator("body").inner_text(timeout=800) or "").strip()
+                ftxt = normalize_text(frame.locator("body").inner_text(timeout=800))
             except Exception:
-                frame_text = ""
-            if frame_text and re.search(
+                ftxt = ""
+            if ftxt and re.search(
                 r"验证失败|出错|请重试|无法验证|verification failed|something went wrong|"
-                r"try again|failed to verify",
-                frame_text,
+                r"try again|failed to verify|no se pudo verificar|échec|erreur|fehlgeschlagen",
+                ftxt,
                 re.I,
             ):
-                print(f"  ⚠️ Turnstile 组件报错: {frame_text[:120]}")
+                print(f"  ⚠️ Turnstile 组件报错: {ftxt[:120]}")
                 return False
             if now - started_at < 3.0:
                 continue
@@ -737,7 +852,14 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                 try:
                     loc = frame.locator(sel)
                     if loc.count() > 0:
-                        loc.first.click(timeout=3000, force=True)
+                        target = loc.first
+                        ok = False
+                        try:
+                            ok = visual_click_locator(page, target)
+                        except Exception:
+                            ok = False
+                        if not ok:
+                            target.click(timeout=3000, force=True)
                         print(f"  🎯 已点击 Turnstile 复选框（{sel}）")
                         clicked = True
                         break
@@ -750,17 +872,26 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                     body = frame.locator("body")
                     if body.count() > 0:
                         idx = click_attempt.get(key, 0)
-                        base = click_positions[idx % len(click_positions)]
-                        pos = {
-                            "x": base["x"] + random.randint(-3, 3),
-                            "y": base["y"] + random.randint(-2, 2),
-                        }
+                        pos = click_positions[idx % len(click_positions)]
                         click_attempt[key] = idx + 1
                         print(f"  🎯 点击 Turnstile 组件区域 {pos}，等待验证…")
+                        clicked_box = False
                         try:
-                            body.click(position=pos, timeout=2000)
+                            body_box = body.bounding_box()
+                            if body_box and body_box["width"] > 0 and body_box["height"] > 0:
+                                vw, vh = _viewport_size(page)
+                                cx = body_box["x"] + pos["x"]
+                                cy = body_box["y"] + pos["y"]
+                                if 0 <= cx <= vw and 0 <= cy <= vh:
+                                    human_click_point(page, cx, cy)
+                                    clicked_box = True
                         except Exception:
-                            pass
+                            clicked_box = False
+                        if not clicked_box:
+                            try:
+                                body.click(position=pos, timeout=2000)
+                            except Exception:
+                                pass
                         time.sleep(0.3)
                 except Exception as e:
                     print(f"  ℹ️ Turnstile 点击尝试失败: {e}")
@@ -1391,7 +1522,7 @@ def login(page, max_attempts: int = None) -> tuple:
             human_type(page, password_input, ACCOUNT_PASS)
             time.sleep(random.uniform(0.35, 0.7))
 
-            turnstile_ok = ensure_turnstile_passed(page, timeout=60, scope="#login")
+            turnstile_ok = ensure_turnstile_passed(page, timeout=TURNSTILE_TIMEOUT, scope="#login")
             shot(page, "02_turnstile_check" if attempt == 1 else f"02_turnstile_check_attempt{attempt}")
             if not turnstile_ok:
                 last_error = "Cloudflare Turnstile 验证未通过"
@@ -2033,7 +2164,7 @@ def process_service_detail(page, service_name: str, tag: str) -> dict:
                 time.sleep(2.0)
         except Exception as e:
             print(f"  ⚠️ 检测/初始化续期 Turnstile 失败: {e}")
-        if not ensure_turnstile_passed(page, timeout=60, scope=renew_scope):
+        if not ensure_turnstile_passed(page, timeout=TURNSTILE_TIMEOUT, scope=renew_scope):
             result["reason"] = "续期表单的 Turnstile 验证未通过"
             result["action"] = "failed"
             result["status"] = "续期失败"

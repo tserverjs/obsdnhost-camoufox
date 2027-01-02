@@ -146,6 +146,7 @@ jobs:
           WATCHDOG_SECONDS: "900"
           MAX_SERVICES: "10"
           RENEW_WAIT_SECONDS: "45"
+          TURNSTILE_TIMEOUT: "90"
         run: |
           echo "⏰ 当前运行时间（北京时间）：$(date)"
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"

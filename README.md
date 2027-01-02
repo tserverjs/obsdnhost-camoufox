@@ -85,6 +85,7 @@
 | `WATCHDOG_SECONDS` | 否 | `900` | 看门狗硬超时（秒），超时后强制退出并推送告警 |
 | `MAX_SERVICES` | 否 | `10` | 最多处理的 Active Services 数量 |
 | `RENEW_WAIT_SECONDS` | 否 | `45` | 点击 Renew 后等待到期时间变化的最长秒数 |
+| `TURNSTILE_TIMEOUT` | 否 | `90` | 每次 Turnstile 验证等待的最长秒数（与 bothosting-camoufox 一致） |
 | `SERVER_START_WAIT_SECONDS` | 否 | `30` | 点击 Start 后等待状态变为 Starting/Online 的最长秒数 |
 | `LOGIN_MAX_ATTEMPTS` | 否 | `4` | 登录最多尝试次数；邮箱框未出现或 Turnstile 未通过时自动清 cookie、重载登录页重试 |
 
@@ -252,10 +253,11 @@ JSON 数据（txt 格式）：
 ## 🧬 人类化输入与点击
 
 - Camoucat 基于 Firefox，Playwright 驱动走的是 Juggler 协议，**不是 Chromium CDP**；因此无法直接使用 Chromium CDP 指令，也不应该为了“CDP”而换成 Chromium（Chrome 自动化特征反而更容易被识别）。
-- 当前脚本使用 Camoucat 自带的 `humanize=True`（myuri 人类鼠标轨迹/滚动/键盘）：
-  - 点击统一走 humanize 包装后的 Playwright `locator.click`，不再用底层 `page.mouse.down/up` 机械点击；
+- 当前脚本使用 Camoucat 自带的 `humanize=True`（myuri 人类鼠标轨迹/滚动/键盘），并参考 bothosting-camoufox 使用带贝塞尔轨迹的人类点击：
+  - 点击先滚动到元素、随机落点，再用贝塞尔曲线移动鼠标、随机按压时长完成 `page.mouse.down/up`；
+  - Turnstile 复选框/组件区域也使用同一套人类点击，坐标点击不再走机械的 `frame body.click`；
   - 邮箱、密码改为逐字符 `keyboard.type` + 随机停顿输入，不用 `fill()` 一次性写入；
-  - Turnstile 点击坐标每次加随机抖动；
+  - Turnstile 先等待 3 秒自动完成，确认 token 稳定后才继续，避免频繁点击打断挑战；
   - 页面操作之间加入随机等待。
 - 这样做的效果等同于（且更适合 Firefox 内核的）人类化操作，比直接发 CDP 事件更自然。
 
