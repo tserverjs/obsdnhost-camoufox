@@ -7,19 +7,10 @@ on:
     # 如果需要更准时，可用 trigger_workflows.py 通过外部 cron 调用 workflow_dispatch。
     - cron: '0 2 * * *'
   workflow_dispatch:      # 支持在 Actions 页面手动触发
-  push:                   # 推送代码即触发一次，方便验证修复是否生效
-    branches: [main]
-    paths:
-      - 'renew-auto.py'
-      - '.github/workflows/obsdnhost-renew.yml'
 
 env:
   TZ: Asia/Shanghai      # 全局配置为北京时间时区
   PYTHONUNBUFFERED: '1'
-
-permissions:
-  contents: read
-  actions: write      # 临时清理残留的 debug 工作流运行记录
 
 jobs:
   monitor:
@@ -29,27 +20,6 @@ jobs:
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@v4
-
-      - name: 🧹 清理残留 debug 工作流运行记录（一次性）
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          WF_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" --paginate \
-            --jq '.workflows[] | select(.name | startswith("debug")) | .id')
-          echo "待清理的 debug workflow id: ${WF_IDS:-（无）}"
-          for wfid in ${WF_IDS}; do
-            RUN_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wfid}/runs?per_page=100" \
-              --paginate --jq '.workflow_runs[].id' || true)
-            for rid in ${RUN_IDS}; do
-              echo "删除 workflow run: ${rid}"
-              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}" || true
-            done
-            echo "禁用 workflow: ${wfid}"
-            gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${wfid}/disable" || true
-          done
-          echo "清理完成"
 
       - name: 🐍 Set up Python
         uses: actions/setup-python@v5
