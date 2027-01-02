@@ -71,8 +71,8 @@ def _host_os() -> str:
     return "linux"
 
 
-# headless：Camoucat 推荐 true（原生无头，像普通窗口）；"virtual"/"virtual-gpu" 已弃用，
-# 仅 Linux 可用；false 为有头（本地有显示器时）。
+# headless：Camoucat README 推荐 true（原生无头，无 GPU 时自动软件渲染）；
+# "virtual"/"virtual-gpu" 已弃用，仅 Linux 可用；false 为有头（本地有显示器时）。
 CAMOUCAT_HEADLESS = os.getenv(
     "CAMOUCAT_HEADLESS", os.getenv("HEADLESS", "true")
 ).strip() or "true"
@@ -644,13 +644,28 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
     click_attempt = {}
     last_debug = 0.0
     feedback_count = 0
+    last_token = ""
+    token_seen_at = 0.0
+    started_at = time.time()
     click_positions = [{"x": 30, "y": 32}, {"x": 45, "y": 32}, {"x": 60, "y": 32}]
 
     while time.time() < deadline:
         # 1) 检查目标范围内的隐藏 input token
-        if get_turnstile_token(page, scope):
-            print("  🎉 Turnstile 验证通过（Token 已生成）")
-            return True
+        token = get_turnstile_token(page, scope)
+        if token:
+            now = time.time()
+            if token != last_token:
+                last_token = token
+                token_seen_at = now
+                print("  ℹ️ Turnstile 已生成 Token，等待验证稳定…")
+            elif now - token_seen_at >= 1.5:
+                print("  🎉 Turnstile 验证通过（Token 已稳定）")
+                return True
+            time.sleep(0.4)
+            continue
+        else:
+            last_token = ""
+            token_seen_at = 0.0
 
         # 2) 找到对应的 Turnstile frame（按 widget id 精确匹配；跳过 tawk.to 等其它 iframe）
         widget_ids = turnstile_widget_ids(page, scope)
@@ -699,6 +714,23 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
             if now - last_click.get(key, 0.0) < 3.0:
                 continue
 
+            # 先给 Turnstile 3 秒自动完成时间，避免刚加载就连续点击打断挑战；
+            # 同时检测组件明确的报错文案，失败时快速返回给上层重试。
+            try:
+                frame_text = (frame.locator("body").inner_text(timeout=800) or "").strip()
+            except Exception:
+                frame_text = ""
+            if frame_text and re.search(
+                r"验证失败|出错|请重试|无法验证|verification failed|something went wrong|"
+                r"try again|failed to verify",
+                frame_text,
+                re.I,
+            ):
+                print(f"  ⚠️ Turnstile 组件报错: {frame_text[:120]}")
+                return False
+            if now - started_at < 3.0:
+                continue
+
             clicked = False
             # 2a) 如果页面已经出现 checkbox / label，优先直接点击
             for sel in ('input[type="checkbox"]', '[role="checkbox"]', "label"):
@@ -730,9 +762,6 @@ def ensure_turnstile_passed(page, timeout: int = 60, scope: str = "") -> bool:
                         except Exception:
                             pass
                         time.sleep(0.3)
-                        if get_turnstile_token(page, scope):
-                            print("  🎉 Turnstile 验证通过（Token 已生成）")
-                            return True
                 except Exception as e:
                     print(f"  ℹ️ Turnstile 点击尝试失败: {e}")
             last_click[key] = time.time()
@@ -1325,11 +1354,12 @@ EXTRACT_SERVER_INFO_JS = r"""
 
 
 # ==================== 登录流程 ====================
-def login(page) -> tuple:
+def login(page, max_attempts: int = None) -> tuple:
     """打开登录页 -> 填账号密码 -> Turnstile -> 提交登录；失败/超时时自动重试。"""
     last_error = "登录失败"
-    for attempt in range(1, LOGIN_MAX_ATTEMPTS + 1):
-        print(f"🌐 登录尝试 {attempt}/{LOGIN_MAX_ATTEMPTS}: 打开登录页: {LOGIN_URL}")
+    attempts = max_attempts if max_attempts and max_attempts > 0 else LOGIN_MAX_ATTEMPTS
+    for attempt in range(1, attempts + 1):
+        print(f"🌐 登录尝试 {attempt}/{attempts}: 打开登录页: {LOGIN_URL}")
         try:
             # 清掉旧 cookie，避免上一轮失败/挑战状态影响本轮 Turnstile
             try:
@@ -1423,7 +1453,7 @@ def login(page) -> tuple:
             page.wait_for_timeout(2000)
             continue
 
-    return False, f"{last_error}（已尝试 {LOGIN_MAX_ATTEMPTS} 次）"
+    return False, f"{last_error}（已尝试 {attempts} 次）"
 
 # ==================== Dashboard / Active Services ====================
 def load_dashboard(page) -> dict:
@@ -2352,64 +2382,23 @@ def _launch_browser(launch_kwargs: dict):
         cm.__exit__(None, None, None)
 
 
-def main():
-    run_start_ts = time.time()
-    beijing_now = get_beijing_time_str()
-    print(f"⏰ 开始运行（北京时间）：{beijing_now}")
-
-    if not ACCOUNT_USER or not ACCOUNT_PASS:
-        msg = "❌ OBSDNHOST 续期脚本未配置账号，请设置 OBSDNHOST_USER / OBSDNHOST_PASS"
-        print(msg)
-        send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
-        sys.exit(2)
-
-    # 解析浏览器的 headless 取值
-    headless_raw = CAMOUCAT_HEADLESS.strip().lower()
-    if headless_raw in ("false", "0", "no", "off"):
-        headless_opt: object = False
-    elif headless_raw in ("true", "1", "yes", "on", "headless"):
-        headless_opt = True
-    else:
-        headless_opt = CAMOUCAT_HEADLESS.strip()  # 例如 "virtual" / "virtual-gpu"
-    if (
-        isinstance(headless_opt, str)
-        and headless_opt.startswith("virtual")
-        and not sys.platform.startswith("linux")
-    ):
-        print("⚠️ headless=virtual 仅支持 Linux，自动改用 headless=True")
-        headless_opt = True
-
-    launch_kwargs = {
-        "headless": headless_opt,
-        "humanize": CAMOUCAT_HUMANIZE,
-        # 默认使用宿主 OS 身份（Camoucat README 推荐；跨 OS 需要 Pro 或 i_know_what_im_doing）
-        "os": CAMOUCAT_OS,
-        "locale": CAMOUCAT_LOCALE,
-        # 允许点击跨域 iframe（如 Turnstile 复选框）里的元素
-        "disable_coop": CAMOUCAT_DISABLE_COOP,
-        "i_know_what_im_doing": CAMOUCAT_I_KNOW,
-    }
-    # geoip=None 表示交给 Camoucat 自动判断（有代理时启用）；失败时会自动降级关闭重试
-    if CAMOUCAT_GEOIP is not None:
-        launch_kwargs["geoip"] = CAMOUCAT_GEOIP
-    if IS_CAMOUCAT:
-        # 允许 page.evaluate("mw:...") 在页面主世界执行（读取 window.turnstile 等）
-        launch_kwargs["main_world_eval"] = CAMOUCAT_MAIN_WORLD_EVAL
-    if CAMOUCAT_CANVAS_NOISE is not None:
-        launch_kwargs["canvas_noise"] = CAMOUCAT_CANVAS_NOISE
-    proxy_cfg = build_proxy_config(PROXY_SERVER)
-    if proxy_cfg:
-        launch_kwargs["proxy"] = proxy_cfg
-
-    print(
-        "🚀 Camoucat 启动配置: "
-        f"os={CAMOUCAT_OS} locale={CAMOUCAT_LOCALE} headless={headless_opt} "
-        f"geoip={'auto' if CAMOUCAT_GEOIP is None else CAMOUCAT_GEOIP} "
-        f"humanize={CAMOUCAT_HUMANIZE} "
-        f"proxy={'已配置' if proxy_cfg else '直连'}"
+def _should_retry_direct(reason: str) -> bool:
+    """登录失败原因是否可能是代理出口被 Turnstile/Cloudflare 拦截。"""
+    r = (reason or "").lower()
+    return any(
+        key in r
+        for key in (
+            "turnstile",
+            "captcha",
+            "登录页未显示邮箱",
+            "加载超时",
+            "登录异常",
+        )
     )
 
-    video_ok = ensure_playwright_ffmpeg()
+
+def run_browser_session(launch_kwargs: dict, video_ok: bool, login_attempts: int = None):
+    """启动浏览器并完成登录/续期；返回 (results, fatal_exc, video_ok)。"""
     results = []
     page = None
     fatal_exc = None
@@ -2431,7 +2420,7 @@ def main():
             page = context.new_page()
             page.on("dialog", _on_dialog)
 
-            login_ok, login_err = login(page)
+            login_ok, login_err = login(page, max_attempts=login_attempts)
             if not login_ok:
                 r = make_result_base("登录", page.url if page else LOGIN_URL)
                 r["reason"] = login_err
@@ -2533,6 +2522,103 @@ def main():
         results.append(r)
     finally:
         _kill_stuck_browser()
+
+    return results, fatal_exc, video_ok
+
+
+def main():
+    run_start_ts = time.time()
+    beijing_now = get_beijing_time_str()
+    print(f"⏰ 开始运行（北京时间）：{beijing_now}")
+
+    if not ACCOUNT_USER or not ACCOUNT_PASS:
+        msg = "❌ OBSDNHOST 续期脚本未配置账号，请设置 OBSDNHOST_USER / OBSDNHOST_PASS"
+        print(msg)
+        send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
+        sys.exit(2)
+
+    # 解析浏览器的 headless 取值
+    headless_raw = CAMOUCAT_HEADLESS.strip().lower()
+    if headless_raw in ("false", "0", "no", "off"):
+        headless_opt: object = False
+    elif headless_raw in ("true", "1", "yes", "on", "headless"):
+        headless_opt = True
+    else:
+        headless_opt = CAMOUCAT_HEADLESS.strip()  # 例如 "virtual" / "virtual-gpu"
+    if (
+        isinstance(headless_opt, str)
+        and headless_opt.startswith("virtual")
+        and not sys.platform.startswith("linux")
+    ):
+        print("⚠️ headless=virtual 仅支持 Linux，自动改用 headless=True")
+        headless_opt = True
+
+    launch_kwargs = {
+        "headless": headless_opt,
+        "humanize": CAMOUCAT_HUMANIZE,
+        # 默认使用宿主 OS 身份（Camoucat README 推荐；跨 OS 需要 Pro 或 i_know_what_im_doing）
+        "os": CAMOUCAT_OS,
+        "locale": CAMOUCAT_LOCALE,
+        # 允许点击跨域 iframe（如 Turnstile 复选框）里的元素
+        "disable_coop": CAMOUCAT_DISABLE_COOP,
+        "i_know_what_im_doing": CAMOUCAT_I_KNOW,
+    }
+    # geoip=None 表示交给 Camoucat 自动判断（有代理时启用）；失败时会自动降级关闭重试
+    if CAMOUCAT_GEOIP is not None:
+        launch_kwargs["geoip"] = CAMOUCAT_GEOIP
+    if IS_CAMOUCAT:
+        # 允许 page.evaluate("mw:...") 在页面主世界执行（读取 window.turnstile 等）
+        launch_kwargs["main_world_eval"] = CAMOUCAT_MAIN_WORLD_EVAL
+    if CAMOUCAT_CANVAS_NOISE is not None:
+        launch_kwargs["canvas_noise"] = CAMOUCAT_CANVAS_NOISE
+    proxy_cfg = build_proxy_config(PROXY_SERVER)
+    if proxy_cfg:
+        launch_kwargs["proxy"] = proxy_cfg
+
+    print(
+        "🚀 Camoucat 启动配置: "
+        f"os={CAMOUCAT_OS} locale={CAMOUCAT_LOCALE} headless={headless_opt} "
+        f"geoip={'auto' if CAMOUCAT_GEOIP is None else CAMOUCAT_GEOIP} "
+        f"humanize={CAMOUCAT_HUMANIZE} "
+        f"proxy={'已配置' if proxy_cfg else '直连'}"
+    )
+
+    video_ok = ensure_playwright_ffmpeg()
+    results, fatal_exc, video_ok = run_browser_session(
+        launch_kwargs,
+        video_ok,
+        # 代理出口若被 Turnstile 拦截，重试同代理意义不大，尽快回退直连
+        login_attempts=(1 if proxy_cfg else None),
+    )
+
+    # 代理出口被 Turnstile/Cloudflare 拦截时，自动关闭代理改用直连重试一次
+    proxy_failed = False
+    if proxy_cfg:
+        if (
+            results
+            and results[0].get("status") == "登录失败"
+            and _should_retry_direct(results[0].get("reason"))
+        ):
+            proxy_failed = True
+        elif fatal_exc is not None and any(
+            k in str(fatal_exc).lower() for k in ("proxy", "socks", "tunnel")
+        ):
+            proxy_failed = True
+
+    if proxy_failed:
+        login_reason = (
+            results[0].get("reason") if results else str(fatal_exc)
+        )
+        print(f"⚠️ 代理出口登录失败（{login_reason}），关闭代理改用直连重试...")
+        retry_kwargs = dict(launch_kwargs)
+        retry_kwargs.pop("proxy", None)
+        results2, fatal_exc2, video_ok = run_browser_session(
+            retry_kwargs,
+            video_ok,
+            login_attempts=LOGIN_MAX_ATTEMPTS,
+        )
+        if results2:
+            results, fatal_exc = results2, fatal_exc2
 
     # 统一生成消息、保存文件并发送
     now_str = get_beijing_time_str()

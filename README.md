@@ -73,7 +73,7 @@
 | `OBSDNHOST_LOGIN_URL` | 否 | `https://obsdnhost.com/login` | 登录页地址 |
 | `OBSDNHOST_DASHBOARD_URL` | 否 | `https://obsdnhost.com/dashboard` | 登录后的控制台地址 |
 | `CAMOUCAT_HEADLESS` / `HEADLESS` | 否 | `true` | 推荐 `true`（新版 Camoucat 原生无头）；`false` 本地有显示器；`virtual` / `virtual-gpu` 已弃用（仅 Linux） |
-| `CAMOUCAT_OS` / `CAMOUFOX_OS` | 否 | 宿主 OS | 身份 OS：`windows` / `macos` / `linux`。标准构建默认宿主 OS 最隐蔽；跨 OS 需 Camoucat Pro 或 `CAMOUCAT_I_KNOW=true`（有泄漏风险） |
+| `CAMOUCAT_OS` / `CAMOUFOX_OS` | 否 | 宿主 OS | 身份 OS：`windows` / `macos` / `linux`。标准构建默认宿主 OS 最隐蔽；跨 OS 需 Camoucat Pro 或 `CAMOUCAT_I_KNOW=true` |
 | `CAMOUCAT_LOCALE` / `CAMOUFOX_LOCALE` | 否 | `en-US` | 浏览器语言（默认 en-US 与 GitHub 出口 IP 更一致；使用代理时可设为对应地区语言） |
 | `CAMOUCAT_GEOIP` | 否 | 自动 | 留空由 Camoucat 自动判断（有代理时启用、直连时关闭）；`true` 强制按出口 IP 对齐时区/地区/WebRTC；`false` 关闭；GeoIP 初始化失败会自动降级关闭 |
 | `CAMOUCAT_CANVAS_NOISE` | 否 | 不设置 | 留空交给 Camoucat 决定（宿主 OS + 未指定 GPU 时保持 stock Firefox）；可设 `true` / `false` |
@@ -245,6 +245,7 @@ JSON 数据（txt 格式）：
 - Camoucat 的 `page.evaluate()` 默认在隔离世界运行，看不到页面自己的 `window.turnstile` / `window.Livewire`；脚本已开启 `main_world_eval=True`，需要访问页面全局变量的回退脚本通过 `mw:` 前缀在主世界执行。
 - 如果日志里看到 Turnstile 显示“站点密钥无效”，说明站点更换了 sitekey。当前版本会动态从页面脚本中提取最新 sitekey（并保留 `TURNSTILE_SITEKEY` 环境变量覆盖），无需手工改代码。
 - 登录页报 `#email` 等待超时（页面被 Cloudflare 拦截/加载慢）或登录 Turnstile 失败时，脚本会自动清 cookie、重新打开登录页并重试，最多 `LOGIN_MAX_ATTEMPTS` 次；遇到 Turnstile 反馈报告 frame 会提前判定失败，不再空等 60 秒。
+- 如果配置了 `PROXY_SERVER` 但代理出口被 Turnstile/Cloudflare 拦截（日志一直停在 `Checking your Browser…` 且 token_len=0），脚本会自动关闭代理、改用直连重试一次；Turnstile 会先等待自动完成并确认 token 稳定后再继续，避免频繁点击打断挑战。
 - 如果点击 Renew 后跳转到账单/结账页面，通常说明该续期需要手动支付，脚本会推送“可能需要手动支付”的说明。
 - 页面改版导致文案变化时，可调整 `renew-auto.py` 中的 `MARK_MANAGE_JS` / `EXTRACT_RENEWAL_JS` 里的按钮与字段匹配规则。
 
